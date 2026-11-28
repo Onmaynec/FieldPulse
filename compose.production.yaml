@@ -135,7 +135,8 @@ services:
     secrets: [db_owner_password, s3_password]
     volumes: [backup_data:/backups]
   proxy:
-    image: nginx:stable-alpine
+    image: fieldpulse-proxy:stable
+    build: ./deploy/nginx
     restart: unless-stopped
     environment:
       FP_PUBLIC_HOST: ${FP_PUBLIC_HOST:?Set FP_PUBLIC_HOST to the TLS hostname}

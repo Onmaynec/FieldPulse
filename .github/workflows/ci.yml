@@ -211,10 +211,11 @@ jobs:
           scanner=aquasec/trivy:0.76.2
           docker pull "$scanner"
           docker build -t fieldpulse-postgres:16 deploy/postgres
-          images=(fieldpulse:security fieldpulse-postgres:16 docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z nginx:stable-alpine)
+          docker build -t fieldpulse-proxy:stable deploy/nginx
+          images=(fieldpulse:security fieldpulse-postgres:16 docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z fieldpulse-proxy:stable)
           names=(application postgres silo nginx)
           for i in "${!images[@]}"; do
-            if [ "$i" -ge 2 ]; then docker pull "${images[$i]}"; fi
+            if [ "$i" = 2 ]; then docker pull "${images[$i]}"; fi
             docker image inspect "${images[$i]}" --format '{{json .RepoDigests}}' > "image-audit/${names[$i]}-digest.json"
             docker save "${images[$i]}" -o "$RUNNER_TEMP/fieldpulse-image.tar"
             docker run --rm -v "$RUNNER_TEMP/fieldpulse-image.tar:/image.tar:ro" \
@@ -231,13 +232,15 @@ jobs:
               if p.stem.endswith("-digest"): continue
               findings = [v for r in json.loads(p.read_text()).get("Results",[]) for v in r.get("Vulnerabilities",[])]
               summary[p.stem] = {"high": sum(v["Severity"]=="HIGH" for v in findings),
+                                 "high_fixable": sum(v["Severity"]=="HIGH" and bool(v.get("FixedVersion")) for v in findings),
                                  "critical":[{"id":v["VulnerabilityID"],"package":v["PkgName"],
                                               "installed":v.get("InstalledVersion"),"fixed":v.get("FixedVersion")}
                                              for v in findings if v["Severity"]=="CRITICAL"]}
           assert len(summary)==4
           pathlib.Path("image-audit/summary.json").write_text(json.dumps(summary,indent=2))
           print(json.dumps(summary,indent=2))
-          assert not any(v["fixed"] for s in summary.values() for v in s["critical"]), "Fixable critical vulnerabilities found"
+          assert not any(s["critical"] for s in summary.values()), "Critical vulnerabilities found"
+          assert not any(s["high_fixable"] for s in summary.values()), "High vulnerabilities with available fixes found"
           PY
       - uses: actions/upload-artifact@v4
         if: always()
