@@ -24,7 +24,8 @@ def env():
         admin = User(id=uid(), org_id=svc.id, role="admin", name="Admin",
                      email="admin@test.local", password_hash=pwd)
         dispatcher = User(id=uid(), org_id=svc.id, role="dispatcher", name="Dispatcher",
-                          email="dispatcher@test.local", password_hash=pwd)
+                          email="dispatcher@test.local", password_hash=pwd,
+                          access_scope={"mode":"all","permissions":"manage","areas":[],"departments":[]})
         engineer = User(id=uid(), org_id=svc.id, role="engineer", name="Engineer",
                         email="engineer@test.local", password_hash=pwd, skills=["electrical"], area="north")
         wrong = User(id=uid(), org_id=svc.id, role="engineer", name="Wrong",

@@ -1,6 +1,7 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: fieldpulse-postgres:16
+    build: ./deploy/postgres
     environment:
       POSTGRES_USER: fieldpulse
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-password}
@@ -27,6 +28,7 @@ services:
       DATABASE_URL: postgresql+psycopg://fieldpulse:${POSTGRES_PASSWORD:-local-dev-password}@postgres:5432/fieldpulse
       SESSION_SECRET: ${SESSION_SECRET:-set-a-random-production-secret}
       COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: fieldpulse
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-fieldpulse}
@@ -46,7 +48,7 @@ services:
   api:
     build: .
     ports:
-      - "8000:8000"
+      - "${FP_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     environment: *app_env
     depends_on:
       migrate:

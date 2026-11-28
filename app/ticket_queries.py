@@ -4,6 +4,7 @@ Every registry query starts from an authenticated role scope. User-supplied
 sort keys never become SQL text; filtering uses SQLAlchemy bind parameters.
 """
 from sqlalchemy import false, or_, select, true
+from .security import site_visibility, unrestricted
 
 from .models import Asset, Site, Ticket, User
 
@@ -17,7 +18,9 @@ def visibility(user):
     if user.role == "engineer":
         return Ticket.assignee_id == user.id
     if user.role in STAFF:
-        return true()
+        if unrestricted(user):
+            return true()
+        return Ticket.site_id.in_(select(Site.id).where(site_visibility(user)))
     return false()
 
 

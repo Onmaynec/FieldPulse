@@ -11,7 +11,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from .db import SessionLocal
-from .models import Event, Outbox, Pause, Ticket, now
+from .models import AuthAttempt, AuthSession, PasswordReset, Event, Outbox, Pause, Ticket, now
 from .api import emit, fmt
 from .worker_health import record_cycle
 from .sla import aware
@@ -55,6 +55,9 @@ def run_once(db: Session):
                           subject="%s: %s" % (kind, t.id[:8]),
                           body="Заявка %s, этап %s, срок %s" % (t.id, stage, fmt(due))))
             count += 1
+    db.query(AuthAttempt).filter(AuthAttempt.created_at < current - timedelta(days=1)).delete(synchronize_session=False)
+    db.query(AuthSession).filter(AuthSession.expires_at < current - timedelta(days=30)).delete(synchronize_session=False)
+    db.query(PasswordReset).filter(PasswordReset.expires_at < current - timedelta(days=30)).delete(synchronize_session=False)
     db.commit()
     return count
 

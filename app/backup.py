@@ -275,6 +275,17 @@ def restore_archive(path):
                                 raise ValueError("Copy verification failed: " + key)
                     run_pg("pg_restore", dest)
                 result = verify_restored(path)
+                # A snapshot may contain a session or reset token that was
+                # revoked afterwards. Never resurrect those capabilities.
+                with SessionLocal() as db:
+                    from .models import AuthSession, PasswordReset, User, now
+                    from sqlalchemy import update
+                    stamp = now()
+                    db.execute(update(AuthSession).where(AuthSession.revoked_at.is_(None)).values(revoked_at=stamp))
+                    db.execute(update(PasswordReset).where(PasswordReset.used_at.is_(None)).values(used_at=stamp))
+                    db.execute(update(User).values(mfa_pending=None, mfa_pending_until=None))
+                    db.commit()
+                result["authentication_capabilities_revoked"] = True
                 s3.delete_object(Bucket=BUCKET, Key=RESTORE_MARKER)
                 return {**result, "elapsed_seconds": round(time.monotonic()-clock, 3)}
             except BaseException:

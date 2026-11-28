@@ -6,14 +6,14 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Request, Query
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .db import get_db
 from .import_csv import import_assets, import_contracts, import_sites
-from .models import AdminAudit, Asset, Contract, Organization, Shift, Site, SLAPolicy, Ticket, User
+from .models import AdminAudit, Asset, Contract, Organization, Shift, Site, SLAPolicy, Ticket, User, now
 from .security import roles
 
 router = APIRouter(prefix="/api/v1/admin", tags=["administration"])
@@ -183,6 +183,14 @@ def profile(engineer_id: str, data: ProfileInput, actor: User = Depends(roles("a
         raise HTTPException(404, detail="Инженер не найден")
     before = {"skills": u.skills, "area": u.area, "active": u.active}
     u.skills, u.area, u.active = list(dict.fromkeys(data.skills)), data.area, data.active
+    if not u.active:
+        from .security import revoke_user_sessions
+        from .models import PasswordReset
+        from sqlalchemy import update
+        revoke_user_sessions(db, u.id)
+        db.execute(update(PasswordReset).where(PasswordReset.user_id == u.id,
+                   PasswordReset.used_at.is_(None)).values(used_at=now()))
+        u.mfa_pending = u.mfa_pending_until = None
     audit(db, actor, "engineer_profile_updated", engineer_id,
           {"before": before, "after": {"skills": u.skills, "area": u.area, "active": u.active}})
     db.commit()
@@ -215,3 +223,138 @@ def audit_log(limit: int = 100, _: User = Depends(roles("admin")),
     events = db.scalars(select(AdminAudit).order_by(AdminAudit.id.desc()).limit(limit)).all()
     return [{"id": e.id, "actor_id": e.actor_id, "action": e.action, "target": e.target,
              "data": e.data, "created_at": e.created_at.isoformat()} for e in events]
+
+class AccessInput(BaseModel):
+    active: bool
+    mode: Literal["all", "restricted", "none"] = "none"
+    permissions: Literal["read", "manage"] = "read"
+    areas: list[str] = Field(default_factory=list, max_length=100)
+    departments: list[str] = Field(default_factory=list, max_length=100)
+    password: str = Field(max_length=256)
+    code: str = Field(default="", max_length=6)
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        for field in ("areas", "departments"):
+            values = list(dict.fromkeys(v.strip() for v in getattr(self, field)))
+            if any(not v or len(v) > 80 for v in values):
+                raise ValueError("Некорректное название области")
+            setattr(self, field, values)
+        if self.mode == "restricted" and not (self.areas or self.departments):
+            raise ValueError("Укажите территории или отделы")
+        if self.mode != "restricted" and (self.areas or self.departments):
+            raise ValueError("Области допустимы только в ограниченном режиме")
+        return self
+
+
+class DepartmentInput(BaseModel):
+    department: str = Field(max_length=80)
+
+
+@router.get("/users")
+def users(_: User = Depends(roles("admin")), db: Session = Depends(get_db)):
+    from .security import scope_for
+    return [{"id": u.id, "name": u.name, "email": u.email, "role": u.role,
+             "active": u.active, "scope": scope_for(u), "mfa_enabled": bool(u.mfa_secret)}
+            for u in db.scalars(select(User).order_by(User.name, User.id))]
+
+
+@router.put("/users/{user_id}/access")
+def user_access(user_id: str, data: AccessInput, request: Request,
+                actor: User = Depends(roles("admin")), db: Session = Depends(get_db)):
+    from .auth import require_password, lock_user, audit as security_audit
+    from .security import revoke_user_sessions, scope_for
+    from .models import PasswordReset
+    from sqlalchemy import update
+    require_password(db, actor, data, request)
+    db.commit()
+    target = lock_user(db, user_id)
+    if not target:
+        raise HTTPException(404, detail="Пользователь не найден")
+    # Admin lifecycle is deliberately outside normal UI; protects last administrator.
+    if target.role == "admin":
+        raise HTTPException(403, detail="Доступ администратора меняется только оператором")
+    before = {"active": target.active, "scope": scope_for(target)}
+    if target.role in ("dispatcher", "manager"):
+        target.access_scope = data.model_dump(include={"mode", "permissions", "areas", "departments"})
+    elif data.mode != "none" or data.areas or data.departments:
+        raise HTTPException(422, detail="Отделы и территории предназначены для диспетчеров и руководителей")
+    target.active = data.active
+    revoke_user_sessions(db, target.id)
+    db.execute(update(PasswordReset).where(PasswordReset.user_id == target.id,
+               PasswordReset.used_at.is_(None)).values(used_at=now()))
+    target.mfa_pending = target.mfa_pending_until = None
+    after = {"active": target.active, "scope": scope_for(target)}
+    security_audit(db, actor.id, "access_changed", target.id, {"before": before, "after": after})
+    db.commit()
+    return after
+
+
+@router.put("/sites/{site_id}/department")
+def assign_department(site_id: str, data: DepartmentInput, actor: User = Depends(roles("admin")),
+                      db: Session = Depends(get_db)):
+    from .auth import audit as security_audit
+    site = db.scalar(select(Site).where(Site.id == site_id).with_for_update())
+    if not site:
+        raise HTTPException(404, detail="Объект не найден")
+    before, site.department = site.department, data.department.strip()
+    security_audit(db, actor.id, "site_department_changed", site.id,
+                   {"before": before, "after": site.department})
+    db.commit()
+    return {"id": site.id, "department": site.department}
+
+
+@router.get("/security-audit")
+def security_log(limit: int = Query(100, ge=1, le=500), _: User = Depends(roles("admin")),
+                 db: Session = Depends(get_db)):
+    from .models import SecurityAudit
+    return [{"id": e.id, "actor_id": e.actor_id, "action": e.action, "target": e.target,
+             "data": e.data, "created_at": e.created_at.isoformat()}
+            for e in db.scalars(select(SecurityAudit).order_by(SecurityAudit.id.desc()).limit(limit))]
+
+class AccountInput(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    name: str = Field(min_length=1, max_length=120)
+    role: Literal["client", "engineer", "dispatcher", "manager"]
+    org_id: str = Field(min_length=32, max_length=32)
+    password: str = Field(max_length=256)
+    code: str = Field(default="", max_length=6)
+
+
+@router.get("/organizations")
+def organizations(_: User = Depends(roles("admin")), db: Session = Depends(get_db)):
+    return [{"id": o.id, "name": o.name} for o in db.scalars(select(Organization).order_by(Organization.name))]
+
+
+@router.post("/users", status_code=201)
+def create_account(data: AccountInput, request: Request, actor: User = Depends(roles("admin")),
+                   db: Session = Depends(get_db)):
+    import secrets
+    from datetime import timedelta
+    from sqlalchemy.exc import IntegrityError
+    from .auth import require_password, audit as security_audit
+    from .security import hash_password, token_hash
+    from .models import PasswordReset
+
+    email = data.email.strip().lower()
+    if email.count("@") != 1 or any(not part or any(c.isspace() for c in part) for part in email.split("@")):
+        raise HTTPException(422, detail="Некорректная электронная почта")
+    require_password(db, actor, data, request)
+    if not db.get(Organization, data.org_id):
+        raise HTTPException(404, detail="Организация не найдена")
+    u = User(email=email, name=data.name.strip(), role=data.role, org_id=data.org_id,
+             password_hash=hash_password(secrets.token_urlsafe(48)), active=True)
+    if not u.name:
+        raise HTTPException(422, detail="Укажите имя")
+    token = secrets.token_urlsafe(32)
+    try:
+        db.add(u)
+        db.flush()
+        db.add(PasswordReset(user_id=u.id, token_hash=token_hash("reset", token),
+                             expires_at=now()+timedelta(minutes=30)))
+        security_audit(db, actor.id, "user_created", u.id, {"role": u.role, "org_id": u.org_id})
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, detail="Учётная запись с такой почтой уже существует") from None
+    return {"id": u.id, "token": token, "expires_in_seconds": 1800}

@@ -1,12 +1,11 @@
-import os
-from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
-from app.db import Base
+from app.db import Base, DATABASE_URL
+from sqlalchemy.engine import make_url
 from app import models  # noqa: F401
 
 config = context.config
-config.set_main_option("sqlalchemy.url", os.getenv("DATABASE_URL", "sqlite:///./fieldpulse.db"))
+config.set_main_option("sqlalchemy.url", make_url(DATABASE_URL).render_as_string(hide_password=False).replace("%", "%%"))
 target_metadata = Base.metadata
 
 def run_migrations_offline():

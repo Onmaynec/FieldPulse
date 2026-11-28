@@ -32,6 +32,11 @@ class User(Base):
     skills = Column(JSON, nullable=False, default=list)
     area = Column(String(80), default="")
     active = Column(Boolean, default=True, nullable=False)
+    access_scope = Column(JSON, nullable=True)
+    mfa_secret = Column(Text, nullable=True)
+    mfa_pending = Column(Text, nullable=True)
+    mfa_pending_until = Column(DateTime(timezone=True), nullable=True)
+    mfa_last_step = Column(Integer, nullable=True)
 
 class Site(Base):
     __tablename__ = "sites"
@@ -41,6 +46,7 @@ class Site(Base):
     city = Column(String(80), nullable=False)
     area = Column(String(80), nullable=False)
     timezone = Column(String(80), nullable=False, default="Europe/Moscow")
+    department = Column(String(80), nullable=False, default="", server_default="")
 
 class Asset(Base):
     __tablename__ = "assets"
@@ -268,3 +274,34 @@ class MonitorCycle(Base):
     id = Column(String(32), primary_key=True)
     last_success_at = Column(DateTime(timezone=True), nullable=True)
     cycles = Column(Integer, nullable=False, default=0)
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+    id = pk()
+    user_id = Column(String(32), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False)
+    csrf_hash = Column(String(64), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    user_agent = Column(String(200), nullable=False, default="")
+
+
+class PasswordReset(Base):
+    __tablename__ = "password_resets"
+    id = pk()
+    user_id = Column(String(32), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class SecurityAudit(Base):
+    __tablename__ = "security_audit"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    actor_id = Column(String(32), ForeignKey("users.id"), nullable=True)
+    action = Column(String(80), nullable=False)
+    target = Column(String(160), nullable=False)
+    data = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)

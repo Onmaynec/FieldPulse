@@ -1,13 +1,13 @@
-FROM postgres:16-bookworm AS pgtools
+FROM postgres:16-trixie AS pgtools
 RUN mkdir -p /pgtools/bin /pgtools/lib \
     && cp /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /pgtools/bin/ \
     && cp "$(ldd /pgtools/bin/pg_dump | awk '$1=="libpq.so.5" {print $3}')" /pgtools/lib/libpq.so.5
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /srv/fieldpulse
 COPY requirements.txt ./
-RUN apt-get update && apt-get install -y --no-install-recommends libpq5 liblz4-1 libzstd1 \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends libpq5 liblz4-1 libzstd1 \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 COPY --from=pgtools /pgtools/bin/ /usr/local/bin/
