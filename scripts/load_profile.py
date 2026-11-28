@@ -10,6 +10,7 @@ import io
 import json
 import os
 import platform
+import random
 import statistics
 import threading
 import time
@@ -71,20 +72,26 @@ def call(browser, method, path, payload=None, kind="json"):
 
 
 def get_browser():
-    if getattr(local, "browser", None) is None:
+    if getattr(local, "browser", None) is None or time.monotonic()-local.login_time > 3600:
         jar = CookieJar()
         browser = {"jar": jar, "opener": build_opener(HTTPCookieProcessor(jar))}
         call(browser, "POST", "/auth/login", {
             "email": "client-a@fieldpulse.local", "password": PASSWORD
         })
         local.browser = browser
+        local.login_time = time.monotonic()
     return local.browser
 
 
-def picture():
-    image = Image.new("RGB", (320, 240), (65, 103, 146))
+def picture(width=320, height=240, realistic=False, seed=0):
+    if realistic:
+        # Deterministic high-detail synthetic images, not customer photographs.
+        rng = random.Random(seed)
+        image = Image.frombytes("RGB", (width, height), rng.randbytes(width*height*3))
+    else:
+        image = Image.new("RGB", (width, height), (65, 103, 146))
     out = io.BytesIO()
-    image.save(out, format="JPEG", quality=80)
+    image.save(out, format="JPEG", quality=88 if realistic else 80)
     return out.getvalue()
 
 
@@ -109,6 +116,10 @@ def main():
     parser.add_argument("--tickets", type=int, default=20)
     parser.add_argument("--photos-per-ticket", type=int, default=5)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--duration-seconds", type=int, default=0,
+                        help="Распределить создание заявок на заданный интервал")
+    parser.add_argument("--realistic-photos", action="store_true",
+                        help="Синтетические JPEG 1920x1080 с детализацией")
     parser.add_argument("--allow-writes", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("/tmp/fieldpulse-load.json"))
     args = parser.parse_args()
@@ -117,6 +128,8 @@ def main():
     if not (1 <= args.tickets <= 10000 and 0 <= args.photos_per_ticket <= 10
             and 1 <= args.workers <= 32):
         parser.error("Limit tickets to 1..10000, photos/ticket 0..10, workers 1..32")
+    if args.duration_seconds < 0 or args.duration_seconds > 86400:
+        parser.error("Duration must be 0..86400 seconds")
     browser = get_browser()
     sites, _ = call(browser, "GET", "/sites")
     if not sites:
@@ -124,13 +137,19 @@ def main():
     assets, _ = call(browser, "GET", "/assets?site_id=" + sites[0]["id"])
     if not assets:
         parser.error("Demo site has no assets")
-    photo = picture()
+    photos = [picture(1920, 1080, True, seed=i) for i in range(4)] if args.realistic_photos else [picture()]
     timings = {"tickets": [], "photos": []}
     errors = []
     start = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(execute, n, sites[0]["id"], assets[0]["id"],
-                               photo, args.photos_per_ticket) for n in range(args.tickets)]
+        futures = []
+        for n in range(args.tickets):
+            due = start + args.duration_seconds*n/max(1, args.tickets)
+            time.sleep(max(0, due-time.perf_counter()))
+            futures.append(pool.submit(execute, n, sites[0]["id"], assets[0]["id"],
+                                       photos[n % len(photos)], args.photos_per_ticket))
+        # The requested profile duration is elapsed wall time, not a burst.
+        time.sleep(max(0, start+args.duration_seconds-time.perf_counter()))
         for future in concurrent.futures.as_completed(futures):
             try:
                 results = future.result()
@@ -142,7 +161,8 @@ def main():
     report = {
         "profile": {"tickets_requested": args.tickets,
                     "photos_requested": args.tickets * args.photos_per_ticket,
-                    "workers": args.workers, "photo_bytes": len(photo)},
+                    "workers": args.workers, "photo_bytes": [len(p) for p in photos],
+                    "duration_requested_seconds": args.duration_seconds, "realistic_photos": args.realistic_photos},
         "environment": {"timestamp_utc": datetime.now(timezone.utc).isoformat(),
                         "os": platform.platform(), "python": platform.python_version(),
                         "cpu_count": os.cpu_count()},
@@ -157,7 +177,7 @@ def main():
             for kind, values in timings.items()
         },
         "failed_tasks": len(errors), "errors": errors[:25],
-        "limitations": "Synthetic local image, single site, no real network outages. "
+        "limitations": "Synthetic JPEGs (not actual field photographs), single site, no real network outages. "
                        "Results apply only to this test environment.",
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

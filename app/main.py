@@ -11,6 +11,9 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from .db import SessionLocal
+from .body_limit import BodyLimit
+from .media import client as storage_client, BUCKET
+from .backup import RESTORE_MARKER
 from .api import router as api_router
 from .board import router as board_router
 from .registry_seek import router as seek_router
@@ -21,7 +24,7 @@ from .incidents_api import router as incidents_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(message)s")
 logger = logging.getLogger("fieldpulse")
-app = FastAPI(title="FieldPulse", version="0.7.0",
+app = FastAPI(title="FieldPulse", version="0.8.0",
               description="Диспетчеризация инженеров, SLA и офлайн-синхронизация",
               docs_url="/api/docs", redoc_url=None)
 app.include_router(board_router)
@@ -55,6 +58,8 @@ async def trace(request: Request, call_next):
                 (time.perf_counter() - started) * 1000)
     return result
 
+app.add_middleware(BodyLimit)
+
 @app.exception_handler(HTTPException)
 async def http_error(request: Request, exc: HTTPException):
     detail = exc.detail
@@ -85,6 +90,18 @@ def ready():
         return {"status": "ok"}
     except Exception:
         raise HTTPException(503, detail="База данных недоступна")
+
+@app.get("/health/storage")
+def storage_ready():
+    try:
+        storage = storage_client()
+        storage.head_bucket(Bucket=BUCKET)
+        if storage.list_objects_v2(Bucket=BUCKET, Prefix=RESTORE_MARKER).get("KeyCount", 0):
+            raise RuntimeError("Incomplete restore")
+        return {"status": "ok"}
+    except Exception:
+        raise HTTPException(503, detail="Хранилище фотографий недоступно или не создано")
+
 
 PUBLIC = Path(__file__).resolve().parent.parent / "public"
 app.mount("/static", StaticFiles(directory=PUBLIC), name="static")

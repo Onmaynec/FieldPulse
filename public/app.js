@@ -652,8 +652,8 @@ async function dbOpen(databaseName){
     request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
   });
 }
-async function storeOp(name,mode,op){
-  const db=await dbOpen();return new Promise((resolve,reject)=>{
+async function storeOp(name,mode,op,databaseName){
+  const db=await dbOpen(databaseName);return new Promise((resolve,reject)=>{
     const tx=db.transaction(name,mode),obj=tx.objectStore(name),request=op(obj);
     let value;
     request.onsuccess=()=>{value=request.result;};
@@ -662,9 +662,62 @@ async function storeOp(name,mode,op){
     tx.onerror=()=>{};
   });
 }
-const dbAll=name=>storeOp(name,"readonly",o=>o.getAll());
-const dbPut=(name,value)=>storeOp(name,"readwrite",o=>o.put(value));
-const dbDel=(name,key)=>storeOp(name,"readwrite",o=>o.delete(key));
+const dbAll=(name,databaseName)=>storeOp(name,"readonly",o=>o.getAll(),databaseName);
+const dbPut=(name,value,databaseName)=>storeOp(name,"readwrite",o=>o.put(value),databaseName);
+const dbDel=(name,key,databaseName)=>storeOp(name,"readwrite",o=>o.delete(key),databaseName);
+const SYNC_TARGET_BYTES=16*1024*1024, SYNC_MAX_BYTES=72*1024*1024;
+const actionPayload=({conflict,server_version,server_status,queue_order,...action})=>action;
+const byQueueOrder=(a,b)=>String(a.client_at).localeCompare(String(b.client_at)) ||
+  (a.queue_order||0)-(b.queue_order||0) || a.uuid.localeCompare(b.uuid);
+// Serialize queue insertion with an IndexedDB transaction, including other tabs.
+async function enqueueAction(action,databaseName){
+  const db=await dbOpen(databaseName);
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction("queue","readwrite"),store=tx.objectStore("queue"),request=store.getAll();
+    let failure;
+    request.onsuccess=()=>{
+      try{
+      const entries=request.result.sort(byQueueOrder);
+      const predecessor=entries.filter(x=>x.ticket_id===action.ticket_id && x.base_version===action.base_version).at(-1);
+      if(predecessor)action.previous_uuid=predecessor.uuid;
+      action.queue_order=Date.now();
+      // Do not let clock reversal reorder a causal chain.
+      if(predecessor && action.client_at<=predecessor.client_at)
+        action.client_at=new Date(Date.parse(predecessor.client_at)+1).toISOString();
+      store.put(action);
+      }catch(err){failure=err;tx.abort();}
+    };
+    tx.oncomplete=()=>{db.close();resolve();};
+    tx.onabort=()=>{db.close();reject(new Error("Не удалось сохранить черновик: "+((failure||tx.error)?.name==="QuotaExceededError"?"хранилище заполнено. Освободите место, не очищая данные FieldPulse.":((failure||tx.error)?.message||"локальное хранилище недоступно"))));};
+    tx.onerror=()=>{};
+  });
+}
+function splitQueue(entries){
+  const batches=[];let batch=[],size=14;
+  for(const item of entries){
+    const bytes=new TextEncoder().encode(JSON.stringify(actionPayload(item))).length+1;
+    if(bytes+14>SYNC_MAX_BYTES)throw new Error("Черновик "+item.uuid+" превышает допустимый размер. Он сохранён локально.");
+    if(batch.length&&(batch.length>=5||size+bytes>SYNC_TARGET_BYTES)){
+      batches.push(batch);batch=[];size=14;
+    }
+    batch.push(item);size+=bytes;
+  }
+  if(batch.length)batches.push(batch);
+  return batches;
+}
+let syncInFlight=null;
+const OFFLINE_IDENTITY="FieldPulseOfflineEngineerV2";
+function rememberIdentity(user){
+  sessionStorage.setItem("fieldpulse-current-user",JSON.stringify(user));
+  try{
+    if(user.role==="engineer"){localStorage.setItem(OFFLINE_IDENTITY,JSON.stringify(user));navigator.storage?.persist?.().catch(()=>{});}
+    else localStorage.removeItem(OFFLINE_IDENTITY);
+  }catch{}
+}
+function clearIdentity(){
+  sessionStorage.removeItem("fieldpulse-current-user");
+  try{localStorage.removeItem(OFFLINE_IDENTITY);}catch{}
+}
 async function migrateLegacy(){
   // Preserve offline work by migrating only records associated with the signed-in engineer.
   if(state.user?.role!=="engineer"||typeof indexedDB.databases!=="function")return;
@@ -712,35 +765,50 @@ async function cacheTasks(){
   try{localStorage.setItem("FieldPulseLastCached:"+state.user.id,state.lastCached);}catch{}
 }
 async function sync(){
-  if(!navigator.onLine){toast("Нет соединения. Черновики сохранены локально.",true);return;}
-  try{
-    if(state.user.role==="engineer"){
-      await cacheTasks();
-      const queue=await dbAll("queue");
-      const pending=queue.filter(x=>!x.conflict).sort((a,b)=>String(a.client_at).localeCompare(String(b.client_at)));
-      if(pending.length){
-        let applied=0;
-        for(let offset=0;offset<pending.length;offset+=30){
+  if(syncInFlight)return syncInFlight;
+  const user=state.user;
+  if(!user)return;
+  const run=async()=>{
+    if(!navigator.onLine){toast("Нет соединения. Черновики сохранены локально.",true);return;}
+    const databaseName="FieldPulseOfflineV2-"+user.id;
+    try{
+      if(user.role==="engineer"){
+        const pending=(await dbAll("queue",databaseName)).filter(x=>!x.conflict).sort(byQueueOrder);
+        const batches=splitQueue(pending);let applied=0,processed=0;
+        for(const batch of batches){
+          if(state.user?.id!==user.id)return;
           const progress=$("#sync-progress");
-          if(progress)progress.textContent="Передача действий: "+(offset+1)+"–"+Math.min(pending.length,offset+30)+" из "+pending.length;
-          const batch=pending.slice(offset,offset+30);
-          const result=await api("/mobile/sync",{method:"POST",body:{actions:batch.map(({conflict,server_version,server_status,...x})=>x)}});
+          if(progress)progress.textContent="Передача действий: "+(processed+1)+"–"+(processed+batch.length)+" из "+pending.length;
+          const result=await api("/mobile/sync",{method:"POST",body:{actions:batch.map(actionPayload)}});
           for(const r of result.results){
             const item=batch.find(x=>x.uuid===r.uuid);if(!item)continue;
             if(["applied","duplicate"].includes(r.status)){
-              await dbDel("queue",item.uuid);applied+=1;
+              await dbDel("queue",item.uuid,databaseName);applied+=1;
             }else{
               item.conflict=r.reason||r.status;item.server_version=r.server_version;
-              item.server_status=r.server_status;await dbPut("queue",item);
+              item.server_status=r.server_status;await dbPut("queue",item,databaseName);
             }
           }
+          processed+=batch.length;
         }
-        toast("Синхронизация завершена. Подтверждено: "+applied+" из "+pending.length);
-      }else toast(queue.length?"Есть неразобранные конфликты":"Данные задач актуальны");
-      state.tickets=await api("/tickets?limit=500");
-      if(state.page==="mobile")$("#content").innerHTML=await mobilePage();
-    }else {await refresh();}
-  }catch(err){toast("Ошибка синхронизации: "+err.message,true);}
+        if(state.user?.id!==user.id)return;
+        await cacheTasks();
+        toast(pending.length?"Синхронизация завершена. Подтверждено: "+applied+" из "+pending.length:"Данные задач актуальны");
+        if(state.page==="mobile")$("#content").innerHTML=await mobilePage();
+      }else await refresh();
+    }catch(err){
+      if(state.user?.id!==user.id)return;
+      if(err.status===401){
+        toast("Сессия истекла. Войдите снова: черновики сохранены на устройстве.",true);
+        if(state.eventStream)state.eventStream.close();
+        state.user=null;clearIdentity();closeModal();viewAuth();
+      }else toast("Синхронизация прервана. Неподтверждённые черновики сохранены: "+err.message,true);
+    }
+  };
+  const task=navigator.locks?.request && user.role==="engineer"
+    ? navigator.locks.request("fieldpulse-sync-"+user.id,run) : run();
+  syncInFlight=task;
+  try{await task;}finally{syncInFlight=null;}
 }
 async function conflictModal(id){
   const item=(await dbAll("queue")).find(x=>x.uuid===id);if(!item)return;
@@ -833,7 +901,7 @@ async function connectEvents(){
 async function loginSubmit(form){
   const obj=Object.fromEntries(new FormData(form));
   const user=await api("/auth/login",{method:"POST",body:obj});
-  state.user=user;sessionStorage.setItem("fieldpulse-current-user",JSON.stringify(user));
+  state.user=user;rememberIdentity(user);
   try{state.lastCached=localStorage.getItem("FieldPulseLastCached:"+user.id)||null;}catch{}
   state.page=user.role==="engineer"?"mobile":"overview";
   viewAuth();if(user.role==="engineer")await migrateLegacy();
@@ -847,14 +915,19 @@ async function logout(){
   state.filter="";state.ticketStatus="";state.ticketPriority="";
   state.ticketSort="newest";state.ticketPage=1;state.ticketPageSize=20;
   state.ticketMode="offset";state.ticketCursors=[];state.board=null;
-  sessionStorage.removeItem("fieldpulse-current-user");
+  clearIdentity();
   closeModal();viewAuth();
 }
 async function init(){
   updateNetwork();
   if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
-  try{state.user=await api("/auth/me");sessionStorage.setItem("fieldpulse-current-user",JSON.stringify(state.user));}
-  catch{if(!navigator.onLine){try{state.user=JSON.parse(sessionStorage.getItem("fieldpulse-current-user")||"null");}catch{}}}
+  try{state.user=await api("/auth/me");rememberIdentity(state.user);}
+  catch(err){
+    if(!navigator.onLine){
+      try{const cached=JSON.parse(localStorage.getItem(OFFLINE_IDENTITY)||sessionStorage.getItem("fieldpulse-current-user")||"null");
+        if(cached?.role==="engineer")state.user=cached;}catch{}
+    }else if(err.status===401)clearIdentity();
+  }
   viewAuth();
   if(state.user){
     try{state.lastCached=localStorage.getItem("FieldPulseLastCached:"+state.user.id)||null;}catch{}
@@ -1046,6 +1119,11 @@ document.addEventListener("submit",async event=>{
       closeModal();await refresh();await details(t.id);toast("Заявка зарегистрирована");return;
     }
     if(form.id==="work-form"){
+      const owner=state.user?.id;
+      if(form.dataset.saving)return;
+      form.dataset.saving="1";
+      const submit=form.querySelector("button[type=submit]");submit.disabled=true;
+      try{
       const data=new FormData(form);const raw=String(data.get("materials")||"").split("\n").map(x=>x.trim()).filter(Boolean);
       const materials=raw.map(line=>{const parts=line.split(":");return {name:parts[0].trim(),quantity:Number(parts[1]||1)};});
       if(materials.some(x=>!x.name||!Number.isFinite(x.quantity)||x.quantity<0))throw new Error("Проверьте количество материалов");
@@ -1055,8 +1133,10 @@ document.addEventListener("submit",async event=>{
       const checks={};for(const x of data.getAll("check"))checks[x]=true;
       const action={uuid:crypto.randomUUID(),ticket_id:form.dataset.id,base_version:Number(form.dataset.version),
         client_at:new Date().toISOString(),summary:String(data.get("summary")||""),checklist:checks,materials,photos};
-      await dbPut("queue",action);closeModal();toast("Черновик сохранён на устройстве");
+      if(state.user?.id!==owner)throw new Error("Учётная запись изменилась. Черновик не отправлен.");
+      await enqueueAction(action,"FieldPulseOfflineV2-"+owner);closeModal();toast("Черновик сохранён на устройстве");
       if(navigator.onLine)await sync();else $("#content").innerHTML=await mobilePage();
+      }finally{delete form.dataset.saving;submit.disabled=false;}
     }
   }catch(err){$("#login-error").textContent=form.id==="login-form"?err.message:"";toast(err.message,true);}
 });

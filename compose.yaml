@@ -85,6 +85,23 @@ services:
       timeout: 6s
       start_period: 40s
       retries: 2
+  backup:
+    profiles: ["backup"]
+    restart: unless-stopped
+    build: .
+    command: python -m app.backup_scheduler
+    environment:
+      <<: *app_env
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+    volumes:
+      - backup_data:/backups
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
 volumes:
+  backup_data:
   postgres_data:
   minio_data:
