@@ -1,133 +1,169 @@
-"""FieldPulse disaster recovery: PostgreSQL + S3 archive with SHA-256 manifest.
-
-Usage inside API container:
-  python -m app.backup create /tmp/fieldpulse-backup.zip
-  python -m app.backup verify /tmp/fieldpulse-backup.zip
-  python -m app.backup restore /tmp/fieldpulse-backup.zip --confirm-empty
-
-Restore is intended ONLY for a new empty isolated instance with API and worker
-stopped. PostgreSQL restore and S3 upload cannot be an atomic transaction.
-"""
+"""Checked PostgreSQL snapshot + immutable, referenced S3 media."""
 import argparse
 import hashlib
 import json
-import shutil
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import contextmanager
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
 
-from .db import DATABASE_URL, SessionLocal
-from .media import BUCKET, client
-from .models import Organization, Ticket, User
+from .db import DATABASE_URL, Base, engine, SessionLocal
+from .media import BUCKET, client, bucket_ready
+from .models import Attachment
 
-FORMAT = "fieldpulse-backup-1"
-MAX_MEMBER = 1024 * 1024 * 1024  # Abort suspicious, oversized archives.
+FORMAT = "fieldpulse-backup-1"  # Legacy read compatibility.
+FORMAT_V2 = "fieldpulse-backup-2"
+MAX_MEMBER = 16 * 1024**3
+MAX_MANIFEST = 64 * 1024**2
+RESTORE_MARKER = "_fieldpulse/restore-incomplete.json"
 
 
 def digest(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
-def checksum_file(path):
+def copy_hash(src, dest=None):
     hasher = hashlib.sha256()
     size = 0
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            hasher.update(chunk)
-            size += len(chunk)
+    for chunk in iter(lambda: src.read(1024 * 1024), b""):
+        size += len(chunk)
+        if size > MAX_MEMBER:
+            raise ValueError("Backup member exceeds safety limit")
+        hasher.update(chunk)
+        if dest is not None:
+            dest.write(chunk)
     return {"sha256": hasher.hexdigest(), "bytes": size}
+
+
+def checksum_file(path):
+    with open(path, "rb") as stream:
+        return copy_hash(stream)
 
 
 def checksum_archive_entry(archive, name):
-    hasher = hashlib.sha256()
-    size = 0
     with archive.open(name) as src:
-        for chunk in iter(lambda: src.read(1024 * 1024), b""):
-            size += len(chunk)
-            hasher.update(chunk)
-    return {"sha256": hasher.hexdigest(), "bytes": size}
+        return copy_hash(src)
 
 
-def pg_command(program, filename):
+def pg_command(program, filename, snapshot=None):
     url = make_url(DATABASE_URL)
     if url.get_backend_name() != "postgresql":
         raise RuntimeError("Backup/restore requires PostgreSQL")
     cmd = [program, "--host", url.host or "localhost",
-           "--port", str(url.port or 5432),
-           "--username", url.username or "fieldpulse", "--dbname", url.database]
+           "--port", str(url.port or 5432), "--username", url.username or "fieldpulse",
+           "--dbname", url.database]
     env = {**os.environ, "PGPASSWORD": url.password or ""}
     if program == "pg_dump":
         cmd += ["--format=custom", "--no-owner", "--no-acl", "--file", str(filename)]
+        if snapshot:
+            cmd += ["--snapshot", snapshot]
     else:
         cmd += ["--clean", "--if-exists", "--no-owner", "--no-acl",
-                "--single-transaction", str(filename)]
+                "--single-transaction", "--exit-on-error", str(filename)]
     return cmd, env
 
 
-def run_pg(program, filename):
-    cmd, env = pg_command(program, filename)
-    subprocess.run(cmd, env=env, check=True, capture_output=True, timeout=300)
+def run_pg(program, filename, snapshot=None):
+    cmd, env = pg_command(program, filename, snapshot)
+    subprocess.run(cmd, env=env, check=True, capture_output=True,
+                   timeout=int(os.getenv("BACKUP_PG_TIMEOUT_SECONDS", "1800")))
+
+
+def inventory(db):
+    counts = {table.name: db.scalar(select(func.count()).select_from(table))
+              for table in Base.metadata.sorted_tables}
+    revision = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+    media = {}
+    for key, thumb, checksum, size in db.execute(select(
+        Attachment.storage_key, Attachment.thumb_key, Attachment.checksum, Attachment.size)):
+        for name, expected in ((key, {"sha256": checksum, "bytes": size}), (thumb, None)):
+            if name in media or not name.startswith("tickets/") or ".." in name.split("/") or "\\" in name:
+                raise ValueError("Invalid or duplicate attachment key")
+            media[name] = expected
+    return counts, revision, media
+
+
+@contextmanager
+def snapshot_inventory():
+    """The exact same MVCC snapshot is used by pg_dump and attachment inventory."""
+    if engine.dialect.name != "postgresql":
+        raise RuntimeError("Backup requires PostgreSQL")
+    with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
+        with conn.begin():
+            conn.execute(text("SET TRANSACTION READ ONLY"))
+            exported = conn.execute(text("SELECT pg_export_snapshot()")).scalar_one()
+            with Session(bind=conn) as db:
+                yield exported, inventory(db)
+
+
+def storage_hash(s3, key, dest=None):
+    stream = s3.get_object(Bucket=BUCKET, Key=key)["Body"]
+    try:
+        return copy_hash(stream, dest)
+    finally:
+        stream.close()
 
 
 def store_archive(out):
+    clock = time.monotonic()
     target = Path(out).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         raise FileExistsError("Refusing to overwrite existing backup: " + str(target))
     s3 = client()
-    s3.head_bucket(Bucket=BUCKET)
+    bucket_ready(s3)
+    # Do not accept a source marked as an incomplete restore.
+    if any(item["Key"] == RESTORE_MARKER for item in
+           s3.list_objects_v2(Bucket=BUCKET, Prefix=RESTORE_MARKER).get("Contents", [])):
+        raise RuntimeError("Source contains an incomplete restore marker")
     with tempfile.TemporaryDirectory() as tmp:
         pg = Path(tmp) / "database.dump"
-        run_pg("pg_dump", pg)
+        with snapshot_inventory() as (snapshot, (counts, revision, media)):
+            created_at = datetime.now(timezone.utc).isoformat()
+            run_pg("pg_dump", pg, snapshot)
         names = {}
         staging = target.with_name(target.name + ".partial")
-        if staging.exists():
-            raise FileExistsError(staging)
+        # Never overwrite another process's partial archive.
+        fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
         try:
             with zipfile.ZipFile(staging, "w", compression=zipfile.ZIP_STORED,
                                  allowZip64=True) as z:
                 z.write(pg, "postgres/database.dump")
                 names["postgres/database.dump"] = checksum_file(pg)
-                paginator = s3.get_paginator("list_objects_v2")
-                for part in paginator.paginate(Bucket=BUCKET):
-                    for item in part.get("Contents", []):
-                        key = item["Key"]
-                        if not key.startswith("tickets/") or ".." in key.split("/"):
-                            raise ValueError("Unexpected object key: " + key)
-                        path = "s3/" + key
-                        if path in names:
-                            raise ValueError("Duplicate key: " + key)
-                        stream = s3.get_object(Bucket=BUCKET, Key=key)["Body"]
-                        hasher = hashlib.sha256()
-                        size = 0
-                        try:
-                            with z.open(path, "w") as dest:
-                                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                                    size += len(chunk)
-                                    hasher.update(chunk)
-                                    dest.write(chunk)
-                        finally:
-                            stream.close()
-                        names[path] = {"sha256": hasher.hexdigest(), "bytes": size}
-                manifest = {
-                    "format": FORMAT,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "bucket": BUCKET,
-                    "members": names,
-                }
+                # Objects are immutable in the application; only snapshot references
+                # are included, not orphan/in-flight uploads.
+                for key, expected in sorted(media.items()):
+                    path = "s3/" + key
+                    with z.open(path, "w", force_zip64=True) as dest:
+                        actual = storage_hash(s3, key, dest)
+                    if expected is not None and actual != expected:
+                        raise ValueError("Attachment checksum/size disagrees with PostgreSQL: " + key)
+                    names[path] = actual
+                manifest = {"format": FORMAT_V2, "created_at": created_at, "bucket": BUCKET,
+                            "schema_revision": revision, "table_counts": counts, "members": names}
                 z.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-            staging.replace(target)
+            verify_archive(staging)
+            with staging.open("rb") as stream:
+                os.fsync(stream.fileno())
+            # Hard link publishes atomically without overwriting an existing archive.
+            os.link(staging, target)
+            staging.unlink()
         except BaseException:
             staging.unlink(missing_ok=True)
             raise
-    return {"path": str(target), "members": len(names),
-            "s3_objects": len(names) - 1}
+    return {"path": str(target), "members": len(names), "s3_objects": len(names)-1,
+            "schema_revision": revision, "table_counts": counts,
+            "elapsed_seconds": round(time.monotonic()-clock, 3)}
 
 
 def verify_archive(path):
@@ -138,14 +174,22 @@ def verify_archive(path):
             raise ValueError("Archive contains repeated filenames")
         if "manifest.json" not in entry_names:
             raise ValueError("Backup manifest is missing")
+        if archive.getinfo("manifest.json").file_size > MAX_MANIFEST:
+            raise ValueError("Manifest exceeds safety limit")
         manifest = json.loads(archive.read("manifest.json"))
-        if manifest.get("format") != FORMAT:
+        if manifest.get("format") not in (FORMAT, FORMAT_V2):
             raise ValueError("Unsupported backup format")
         members = manifest.get("members")
         if not isinstance(members, dict) or "postgres/database.dump" not in members:
             raise ValueError("Invalid backup manifest")
         if set(entry_names) != set(members) | {"manifest.json"}:
             raise ValueError("Archive and manifest list different entries")
+        if manifest["format"] == FORMAT_V2:
+            counts = manifest.get("table_counts")
+            if (not isinstance(counts, dict) or not counts or
+                not isinstance(manifest.get("schema_revision"), str) or
+                any(type(v) is not int or v < 0 for v in counts.values())):
+                raise ValueError("Invalid database inventory")
         for item in entries:
             if item.filename == "manifest.json":
                 continue
@@ -158,56 +202,118 @@ def verify_archive(path):
             observed = checksum_archive_entry(archive, item.filename)
             if not isinstance(expected, dict) or expected != observed:
                 raise ValueError("Checksum mismatch: " + item.filename)
-        return {"valid": True, "members": len(members),
-                "s3_objects": len(members) - 1, "manifest": manifest}
+        return {"valid": True, "members": len(members), "s3_objects": len(members) - 1,
+                "manifest": manifest}
+
+
+def verify_restored(path):
+    report = verify_archive(path)
+    manifest = report["manifest"]
+    s3 = client()
+    with SessionLocal() as db:
+        counts, revision, media = inventory(db)
+    if manifest["format"] == FORMAT_V2:
+        if counts != manifest["table_counts"] or revision != manifest["schema_revision"]:
+            raise ValueError("Restored database inventory differs from archive")
+        if set(media) != {name[3:] for name in manifest["members"] if name.startswith("s3/")}:
+            raise ValueError("Restored attachment inventory differs from archive")
+    for key, expected in media.items():
+        if "s3/" + key not in manifest["members"]:
+            raise ValueError("Restored database references missing archive member: " + key)
+        archived = manifest["members"]["s3/" + key]
+        if expected is not None and expected != archived:
+            raise ValueError("Restored attachment metadata differs from archive: " + key)
+    for name, expected in manifest["members"].items():
+        if name.startswith("s3/") and storage_hash(s3, name[3:]) != expected:
+            raise ValueError("Restored S3 checksum mismatch: " + name)
+    listed = set()
+    for part in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET):
+        listed.update(item["Key"] for item in part.get("Contents", []))
+    if listed - {RESTORE_MARKER} != {name[3:] for name in manifest["members"] if name.startswith("s3/")}:
+        raise ValueError("Unexpected objects in restored bucket")
+    return {"valid": True, "table_counts": counts, "schema_revision": revision,
+            "s3_objects": report["s3_objects"], "legacy_archive": manifest["format"] == FORMAT}
 
 
 def restore_archive(path):
-    report = verify_archive(path)  # Validate before touching PostgreSQL/S3.
+    clock = time.monotonic()
+    report = verify_archive(path)
     if report["manifest"]["bucket"] != BUCKET:
         raise ValueError("Backup bucket does not match target S3_BUCKET")
-    with SessionLocal() as db:
-        if (db.scalar(select(func.count(Organization.id))) or 0) > 0 or (
-            db.scalar(select(func.count(User.id))) or 0) > 0 or (
-            db.scalar(select(func.count(Ticket.id))) or 0) > 0:
-            raise RuntimeError("Restore only to an EMPTY database")
-    s3 = client()
-    objects = s3.list_objects_v2(Bucket=BUCKET, MaxKeys=1)
-    if objects.get("KeyCount", 0):
-        raise RuntimeError("Restore only to an EMPTY object-storage bucket")
-    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(path) as archive:
-        dest = Path(tmp) / "database.dump"
-        with archive.open("postgres/database.dump") as src, dest.open("wb") as target:
-            shutil.copyfileobj(src, target, length=1024 * 1024)
-        run_pg("pg_restore", dest)
-        restored = 0
-        for filename in report["manifest"]["members"]:
-            if filename.startswith("s3/"):
-                key = filename[3:]
-                with archive.open(filename) as obj:
-                    s3.upload_fileobj(obj, BUCKET, key,
-                                      ExtraArgs={"ContentType": "image/jpeg"})
-                restored += 1
-    return {"restored_s3_objects": restored,
-            "note": "Restore is not atomic across PostgreSQL and S3; verify immediately."}
+    if engine.dialect.name != "postgresql":
+        raise RuntimeError("Restore requires PostgreSQL")
+    # Serialize restore attempts, including the preflight, in this target.
+    with engine.connect() as lock:
+        lock.execute(text("SELECT pg_advisory_lock(861527031)"))
+        try:
+            with SessionLocal() as db:
+                counts, target_revision, _ = inventory(db)
+                if report["manifest"]["format"] == FORMAT_V2 and target_revision != report["manifest"]["schema_revision"]:
+                    raise RuntimeError("Restore target schema revision must match the archive")
+                if any(counts.values()):
+                    raise RuntimeError("Restore only to an EMPTY migrated database (all application tables)")
+            s3 = client()
+            bucket_ready(s3)
+            if s3.list_objects_v2(Bucket=BUCKET, MaxKeys=1).get("KeyCount", 0):
+                raise RuntimeError("Restore only to an EMPTY object-storage bucket; discard failed isolated target")
+            # The persistent marker also covers abrupt termination, not just Python exceptions.
+            s3.put_object(Bucket=BUCKET, Key=RESTORE_MARKER, Body=json.dumps(
+                {"state": "incomplete", "started_at": datetime.now(timezone.utc).isoformat()}).encode())
+            try:
+                with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(path) as archive:
+                    dest = Path(tmp) / "database.dump"
+                    with archive.open("postgres/database.dump") as src, dest.open("wb") as out:
+                        shutil.copyfileobj(src, out, length=1024 * 1024)
+                    # Media first. Failure here leaves the database empty. Never expose
+                    # the target until the marker has been removed after verification.
+                    for filename, expected in report["manifest"]["members"].items():
+                        if filename.startswith("s3/"):
+                            key = filename[3:]
+                            with archive.open(filename) as obj:
+                                s3.upload_fileobj(obj, BUCKET, key, ExtraArgs={"ContentType": "image/jpeg"})
+                            if storage_hash(s3, key) != expected:
+                                raise ValueError("Copy verification failed: " + key)
+                    run_pg("pg_restore", dest)
+                result = verify_restored(path)
+                s3.delete_object(Bucket=BUCKET, Key=RESTORE_MARKER)
+                return {**result, "elapsed_seconds": round(time.monotonic()-clock, 3)}
+            except BaseException:
+                # Intentionally leave the marker and partial target for diagnosis.
+                # No automatic destructive cleanup or retry into a nonempty target.
+                raise
+        finally:
+            lock.execute(text("SELECT pg_advisory_unlock(861527031)"))
 
 
 def main():
     parser = argparse.ArgumentParser(description="FieldPulse backup and verification")
-    parser.add_argument("action", choices=("create", "verify", "restore"))
+    parser.add_argument("action", choices=("create", "verify", "restore", "verify-restored"))
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--confirm-empty", action="store_true",
-                        help="Acknowledge recovery on a new isolated, empty instance")
+    parser.add_argument("--confirm-empty", action="store_true")
+    parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    if args.action == "create":
-        print(json.dumps(store_archive(args.archive), ensure_ascii=False))
-    elif args.action == "verify":
-        report = verify_archive(args.archive)
-        print(json.dumps({k: v for k, v in report.items() if k != "manifest"}, ensure_ascii=False))
-    else:
-        if not args.confirm_empty:
-            parser.error("restore requires --confirm-empty and a stopped API/worker")
-        print(json.dumps(restore_archive(args.archive), ensure_ascii=False))
+    started = time.monotonic()
+    try:
+        if args.action == "create":
+            report = store_archive(args.archive)
+        elif args.action == "verify":
+            result = verify_archive(args.archive)
+            report = {k: v for k, v in result.items() if k != "manifest"}
+        elif args.action == "verify-restored":
+            report = verify_restored(args.archive)
+        else:
+            if not args.confirm_empty:
+                parser.error("restore requires --confirm-empty and a stopped API/worker/monitor")
+            report = restore_archive(args.archive)
+    except Exception as error:
+        report = {"valid": False, "action": args.action, "error_type": type(error).__name__,
+                  "elapsed_seconds": round(time.monotonic()-started, 3)}
+        if args.report:
+            args.report.write_text(json.dumps(report, indent=2), encoding="utf8")
+        raise
+    if args.report:
+        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
+    print(json.dumps(report, ensure_ascii=False))
 
 
 if __name__ == "__main__":

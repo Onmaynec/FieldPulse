@@ -21,7 +21,7 @@ jobs:
       - name: Test
         run: pytest -q
       - name: Check JavaScript
-        run: node --check public/app.js
+        run: node --check public/app.js && node --check public/sw.js && bash -n scripts/recovery_drill.sh
       - name: Generate OpenAPI
         run: python -c "from app.main import app; assert '/api/v1/mobile/sync' in app.openapi()['paths']"
   image:
@@ -140,3 +140,23 @@ jobs:
       - name: Remove dedicated benchmark volumes
         if: always()
         run: docker compose down -v
+
+  recovery-drill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install drill dependencies
+        run: pip install Pillow==11.1.0
+      - name: Isolated recovery and fault drill
+        run: bash scripts/recovery_drill.sh
+      - name: Publish recovery evidence (reports only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fieldpulse-v08-recovery
+          path: recovery-artifacts/*.json
+          if-no-files-found: warn

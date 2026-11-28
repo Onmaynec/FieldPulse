@@ -123,6 +123,8 @@ class Worklog(Base):
     engineer_id = Column(String(32), ForeignKey("users.id"), nullable=False)
     action_uuid = Column(String(36), nullable=False)
     request_hash = Column(String(64), nullable=True)
+    base_version = Column(Integer, nullable=True)
+    applied_version = Column(Integer, nullable=True)
     summary = Column(String(2000), nullable=False, default="")
     checklist = Column(JSON, nullable=False, default=dict)
     materials = Column(JSON, nullable=False, default=list)

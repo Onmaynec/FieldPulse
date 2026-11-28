@@ -46,7 +46,7 @@ def assert_queue(page, expected):
     assert count == expected, "Expected %d queued operations, found %s" % (expected, count)
 
 
-def save_work(page, ticket_id, summary, with_photos=False):
+def save_work(page, ticket_id, summary, with_photos=False, expect_saved=True):
     page.locator('button[data-work-ticket="%s"]' % ticket_id).click()
     page.locator('#work-form [name="summary"]').fill(summary)
     page.locator('#work-form input[name="check"]').evaluate_all(
@@ -65,7 +65,8 @@ def save_work(page, ticket_id, summary, with_photos=False):
             {"name": "after.jpg", "mimeType": "image/jpeg", "buffer": content},
         ])
     page.locator('#work-form button[type="submit"]').click()
-    expect(page.locator("#modal-root")).to_be_empty(timeout=10000)
+    if expect_saved:
+        expect(page.locator("#modal-root")).to_be_empty(timeout=10000)
 
 
 def main():
@@ -112,12 +113,47 @@ def main():
         page.reload(wait_until="domcontentloaded")
         expect(page.locator('button[data-work-ticket="%s"]' % ticket["id"])).to_be_visible(timeout=15000)
         assert_queue(page, 1)
+        # Close the original tab to discard sessionStorage; cached identity and queue survive.
+        page.close()
+        page = context.new_page()
+        page.goto(ROOT, wait_until="domcontentloaded")
+        expect(page.locator('button[data-work-ticket="%s"]' % ticket["id"])).to_be_visible(timeout=15000)
+        assert_queue(page, 1)
+        # Deterministic quota fault (not a hardware storage-capacity measurement).
+        page.evaluate("""() => {
+            window.originalPut = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function(value) {
+                if (this.name === "queue") throw new DOMException("quota test", "QuotaExceededError");
+                return window.originalPut.call(this, value);
+            };
+        }""")
+        save_work(page, ticket["id"], "Unsaved quota draft", expect_saved=False)
+        expect(page.locator("#toast")).to_contain_text("хранилище заполнено", timeout=10000)
+        expect(page.locator('#work-form [name="summary"]')).to_have_value("Unsaved quota draft")
+        assert_queue(page, 1)
+        page.evaluate("() => { IDBObjectStore.prototype.put = window.originalPut; closeModal(); }")
+        for index in range(5):
+            save_work(page, ticket["id"], "Continuation %d" % index)
+        assert_queue(page, 6)
+        # Commit the first batch but discard its response. Retry must preserve UUIDs.
+        forwarded = []
+        def lose_response(route):
+            if not forwarded:
+                response = route.fetch()
+                assert response.ok
+                forwarded.append(True)
+            route.abort()
+        page.route("**/api/v1/mobile/sync", lose_response)
         context.set_offline(False)
+        page.evaluate("async () => await sync()")
+        assert forwarded
+        assert_queue(page, 6)
+        page.unroute("**/api/v1/mobile/sync")
         page.evaluate("async () => await sync()")
         page.wait_for_function("async () => (await dbAll('queue')).length === 0", timeout=40000)
         assert len(engineer.request("GET", "/tickets/"+ticket["id"]+"/attachments")) == 2
         logs = engineer.request("GET", "/tickets/"+ticket["id"]+"/worklogs")
-        assert len(logs) == 1 and logs[0]["summary"] == "Offline work with two images"
+        assert len(logs) == 6 and any(x["summary"] == "Offline work with two images" for x in logs)
         # A dispatcher changes status while the engineer is offline. No silent overwrite.
         context.set_offline(True)
         save_work(page, ticket["id"], "Offline note after cancellation")
@@ -133,7 +169,7 @@ def main():
         )
         assert_queue(page, 1)
         browser.close()
-    print("Browser offline PWA: two photos, persistent queue, reconnect and safe conflict — OK")
+    print("Browser offline PWA: two photos, tab restart, quota fault, bounded batches, lost response and safe conflict — OK")
 
 
 if __name__ == "__main__":

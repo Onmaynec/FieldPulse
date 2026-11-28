@@ -4,6 +4,7 @@ import os
 import uuid
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -16,7 +17,8 @@ def client():
         "s3", endpoint_url=os.getenv("S3_ENDPOINT", "http://minio:9000"),
         aws_access_key_id=os.getenv("S3_ACCESS_KEY", "fieldpulse"),
         aws_secret_access_key=os.getenv("S3_SECRET_KEY", "change-me"),
-        region_name="us-east-1"
+        region_name="us-east-1",
+        config=Config(connect_timeout=3, read_timeout=10, retries={"mode": "standard", "total_max_attempts": 2})
     )
 
 def bucket_ready(c):
@@ -61,6 +63,10 @@ def save_image(data: bytes, ticket_id: str):
 
 def read_image(key: str):
     try:
-        return client().get_object(Bucket=BUCKET, Key=key)["Body"].read()
+        stream = client().get_object(Bucket=BUCKET, Key=key)["Body"]
+        try:
+            return stream.read()
+        finally:
+            stream.close()
     except (ClientError, BotoCoreError):
         raise HTTPException(503, detail="Файл временно недоступен")

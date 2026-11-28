@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from .api import emit, fmt, serialize_ticket, template, ticket_for
@@ -36,6 +36,7 @@ class Action(BaseModel):
     uuid: uuid.UUID
     ticket_id: str
     base_version: int = Field(ge=1)
+    previous_uuid: uuid.UUID | None = None
     client_at: datetime
     summary: str = Field(default="", max_length=2000)
     checklist: dict[str, bool] = Field(default_factory=dict)
@@ -49,87 +50,96 @@ class Batch(BaseModel):
 def sync(batch: Batch, user: User = Depends(roles("engineer")),
          db: Session = Depends(get_db)):
     results = []
-    advanced = {}  # Track only versions applied in THIS batch; never silently rebase remote edits.
+    advanced = {}
     for action in batch.actions:
-        key = str(action.uuid)
-        canonical = json.dumps(action.model_dump(mode="json", exclude={"uuid"}),
-                               ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
-        previous = db.scalar(select(Worklog).where(
-            Worklog.engineer_id == user.id, Worklog.action_uuid == key))
-        if previous:
-            if previous.request_hash is not None and previous.request_hash != fingerprint:
-                results.append({"uuid": key, "status": "conflict", "reason": "UUID_REUSED_WITH_DIFFERENT_PAYLOAD"})
-            else:
-                results.append({"uuid": key, "status": "duplicate", "worklog_id": previous.id,
-                                "server_at": fmt(previous.server_at)})
-            continue
-        t = db.scalar(select(Ticket).where(Ticket.id == action.ticket_id).with_for_update())
-        # Another worker may have committed the UUID while we waited for the row lock.
-        # Re-read after the lock to preserve duplicate semantics under concurrency.
-        concurrent = db.scalar(select(Worklog).where(
-            Worklog.engineer_id == user.id, Worklog.action_uuid == key))
-        if concurrent:
-            if concurrent.request_hash is not None and concurrent.request_hash != fingerprint:
-                results.append({"uuid": key, "status": "conflict", "reason": "UUID_REUSED_WITH_DIFFERENT_PAYLOAD"})
-            else:
-                results.append({"uuid": key, "status": "duplicate",
-                                "worklog_id": concurrent.id, "server_at": fmt(concurrent.server_at)})
-            continue
-        if not t or t.assignee_id != user.id:
-            results.append({"uuid": key, "status": "conflict", "reason": "NOT_ASSIGNED"})
-            continue
-        chain = advanced.get(t.id)
+        try:
+            result = apply_action(db, user, action, advanced)
+            results.append(result)
+        finally:
+            # Every item has an independent transaction, including conflicts and
+            # duplicates. Never retain locks between unrelated queue items.
+            db.rollback()
+    return {"results": results, "server_at": fmt(now())}
+
+
+def apply_action(db, user, action, advanced):
+    key = str(action.uuid)
+    # Keep fingerprints of pre-v0.8 clients stable. New chains are explicit.
+    body = action.model_dump(mode="json", exclude={"uuid"})
+    if action.previous_uuid is None:
+        body.pop("previous_uuid", None)
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
+    if db.bind.dialect.name == "postgresql":
+        # UUID uniqueness is per engineer, even across different tickets.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                   {"key": "mobile:" + user.id + ":" + key})
+    previous = db.scalar(select(Worklog).where(
+        Worklog.engineer_id == user.id, Worklog.action_uuid == key))
+    if previous:
+        if previous.request_hash is not None and previous.request_hash != fingerprint:
+            return {"uuid": key, "status": "conflict", "reason": "UUID_REUSED_WITH_DIFFERENT_PAYLOAD"}
+        if previous.applied_version is not None:
+            advanced[previous.ticket_id] = {"base": previous.base_version, "version": previous.applied_version}
+        return {"uuid": key, "status": "duplicate", "worklog_id": previous.id,
+                "server_at": fmt(previous.server_at), "server_version": previous.applied_version}
+    t = db.scalar(select(Ticket).where(Ticket.id == action.ticket_id).with_for_update())
+    if not t or t.assignee_id != user.id:
+        return {"uuid": key, "status": "conflict", "reason": "NOT_ASSIGNED"}
+    chain = advanced.get(t.id)
+    if action.previous_uuid is not None:
+        predecessor = db.scalar(select(Worklog).where(
+            Worklog.engineer_id == user.id, Worklog.ticket_id == t.id,
+            Worklog.action_uuid == str(action.previous_uuid)))
+        sequential = (predecessor is not None and predecessor.base_version == action.base_version
+                      and predecessor.applied_version == t.version)
+        valid_version = sequential
+    else:
         sequential = (chain is not None and chain["base"] == action.base_version
                       and chain["version"] == t.version)
-        if (t.version != action.base_version and not sequential) or t.status not in ("accepted", "in_progress", "returned"):
-            results.append({"uuid": key, "status": "conflict", "reason": "VERSION_OR_STATUS",
-                            "server_version": t.version, "server_status": t.status})
-            continue
-        required = set(template(db, t))
-        if not set(action.checklist).issubset(required):
-            results.append({"uuid": key, "status": "invalid", "reason": "UNKNOWN_CHECKLIST_ITEM"})
-            continue
-        if any(not isinstance(m.get("name"), str) or not m["name"].strip() or len(m["name"]) > 150
-               or type(m.get("quantity")) not in (int, float)
-               or not math.isfinite(m["quantity"]) or m["quantity"] < 0 for m in action.materials):
-            results.append({"uuid": key, "status": "invalid", "reason": "INVALID_MATERIAL"})
-            continue
-        try:
-            decoded = [(p.name, base64.b64decode(p.data, validate=True)) for p in action.photos]
-            if any(len(raw) > 10 * 1024 * 1024 for _, raw in decoded):
-                raise ValueError("FILE_TOO_LARGE")
-        except (binascii.Error, ValueError) as exc:
-            results.append({"uuid": key, "status": "invalid", "reason": str(exc)})
-            continue
-        try:
-            w = Worklog(ticket_id=t.id, engineer_id=user.id, action_uuid=key,
-                        request_hash=fingerprint, summary=action.summary, checklist=action.checklist,
-                        materials=action.materials, client_at=action.client_at, server_at=now())
-            db.add(w)
-            db.flush()
-            for _, raw in decoded:
-                image = save_image(raw, t.id)
-                db.add(Attachment(ticket_id=t.id, worklog_id=w.id, uploader_id=user.id, **image))
-            t.version += 1
-            emit(db, t, "worklog_synced", user.id,
-                 {"worklog_id": w.id, "client_at": fmt(action.client_at),
-                  "server_at": fmt(w.server_at), "photo_count": len(decoded)},
-                 key="sync:" + user.id + ":" + key)
-            db.commit()
-            advanced[t.id] = {"base": action.base_version, "version": t.version}
-            results.append({"uuid": key, "status": "applied", "worklog_id": w.id,
-                            "server_at": fmt(w.server_at), "server_version": t.version})
-        except Exception:
-            db.rollback()
-            raise
-    return {"results": results, "server_at": fmt(now())}
+        valid_version = t.version == action.base_version or sequential
+    if not valid_version or t.status not in ("accepted", "in_progress", "returned"):
+        return {"uuid": key, "status": "conflict", "reason": "VERSION_OR_STATUS",
+                "server_version": t.version, "server_status": t.status}
+    required = set(template(db, t))
+    if not set(action.checklist).issubset(required):
+        return {"uuid": key, "status": "invalid", "reason": "UNKNOWN_CHECKLIST_ITEM"}
+    if any(not isinstance(m.get("name"), str) or not m["name"].strip() or len(m["name"]) > 150
+           or type(m.get("quantity")) not in (int, float)
+           or not math.isfinite(m["quantity"]) or m["quantity"] < 0 for m in action.materials):
+        return {"uuid": key, "status": "invalid", "reason": "INVALID_MATERIAL"}
+    try:
+        decoded = [(p.name, base64.b64decode(p.data, validate=True)) for p in action.photos]
+        if any(len(raw) > 10 * 1024 * 1024 for _, raw in decoded):
+            raise ValueError("FILE_TOO_LARGE")
+    except (binascii.Error, ValueError) as exc:
+        return {"uuid": key, "status": "invalid", "reason": str(exc)}
+    w = Worklog(ticket_id=t.id, engineer_id=user.id, action_uuid=key,
+                request_hash=fingerprint, base_version=action.base_version,
+                applied_version=t.version + 1, summary=action.summary,
+                checklist=action.checklist, materials=action.materials,
+                client_at=action.client_at, server_at=now())
+    db.add(w)
+    db.flush()
+    for _, raw in decoded:
+        image = save_image(raw, t.id)
+        db.add(Attachment(ticket_id=t.id, worklog_id=w.id, uploader_id=user.id, **image))
+    t.version += 1
+    emit(db, t, "worklog_synced", user.id,
+         {"worklog_id": w.id, "client_at": fmt(w.client_at),
+          "server_at": fmt(w.server_at), "photo_count": len(decoded)},
+         key="sync:" + user.id + ":" + key)
+    db.commit()
+    advanced[t.id] = {"base": action.base_version, "version": t.version}
+    return {"uuid": key, "status": "applied", "worklog_id": w.id,
+            "server_at": fmt(w.server_at), "server_version": t.version}
 
 @router.post("/tickets/{ticket_id}/attachments")
 async def upload_photo(ticket_id: str, file: UploadFile = File(...),
                        user: User = Depends(current_user),
                        db: Session = Depends(get_db)):
-    t = ticket_for(db, user, ticket_id)
+    t = db.scalar(select(Ticket).where(Ticket.id == ticket_id).with_for_update())
+    t = ticket_for(db, user, t)
     allowed = ("new", "triage") if user.role == "client" else ("accepted", "in_progress", "returned")
     if t.status not in allowed or user.role not in ("client", "engineer"):
         raise HTTPException(409, detail="Для заявки нельзя загружать фото")
