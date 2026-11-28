@@ -208,12 +208,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p image-audit
-          scanner=aquasec/trivy:0.69.3
+          scanner=aquasec/trivy:0.76.2
           docker pull "$scanner"
-          images=(fieldpulse:security postgres:16-alpine docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z nginx:stable-alpine)
+          docker build -t fieldpulse-postgres:16 deploy/postgres
+          images=(fieldpulse:security fieldpulse-postgres:16 docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z nginx:stable-alpine)
           names=(application postgres silo nginx)
           for i in "${!images[@]}"; do
-            if [ "$i" != 0 ]; then docker pull "${images[$i]}"; fi
+            if [ "$i" -ge 2 ]; then docker pull "${images[$i]}"; fi
             docker image inspect "${images[$i]}" --format '{{json .RepoDigests}}' > "image-audit/${names[$i]}-digest.json"
             docker save "${images[$i]}" -o "$RUNNER_TEMP/fieldpulse-image.tar"
             docker run --rm -v "$RUNNER_TEMP/fieldpulse-image.tar:/image.tar:ro" \

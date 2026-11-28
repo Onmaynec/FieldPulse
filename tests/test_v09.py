@@ -84,6 +84,10 @@ def test_mfa_replay_encrypted_and_password_change(env, monkeypatch):
     assert c.post(BASE + "/auth/login", json={**login, "code": otp(seed, current)}).status_code == 200
     assert c.post(BASE + "/auth/login", json={**login, "code": otp(seed, current)}).status_code == 401
     current += 1
+    # An existing valid cookie must not overwrite the uncommitted consumed TOTP.
+    assert c.post(BASE + "/auth/login", json={**login, "code": otp(seed, current)}).status_code == 200
+    assert c.post(BASE + "/auth/login", json={**login, "code": otp(seed, current)}).status_code == 401
+    current += 1
     result = post(c, "/auth/password/change",
                   {"password": "test-pass", "new_password": "changed-password-2026", "code": otp(seed, current)},
                   c.cookies["fp_csrf"])
@@ -182,7 +186,10 @@ def test_manager_scope_and_cross_resource_isolation(env):
     # Customer B must also be unable to read all variants of customer A data.
     signin(c, "a@test.local")
     for path in (f"/attachments/{hidden_attachment}", f"/attachments/{hidden_attachment}?thumb=true", f"/acts/{hidden_act}"):
-        assert c.get(BASE+path).status_code == 404
+        response = c.get(BASE+path)
+        assert response.status_code == 404
+        missing = c.get(BASE+path.replace(hidden_attachment, "f"*32).replace(hidden_act, "f"*32))
+        assert response.json()["message"] == missing.json()["message"]
 
 
 def test_provision_account_and_admin_protection(env):

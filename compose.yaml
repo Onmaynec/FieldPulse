@@ -1,6 +1,7 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: fieldpulse-postgres:16
+    build: ./deploy/postgres
     environment:
       POSTGRES_USER: fieldpulse
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-password}

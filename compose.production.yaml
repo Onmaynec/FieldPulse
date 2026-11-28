@@ -23,7 +23,8 @@ x-runtime: &runtime
       condition: service_completed_successfully
 services:
   postgres:
-    image: postgres:16-alpine
+    image: fieldpulse-postgres:16
+    build: ./deploy/postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -69,7 +70,10 @@ services:
       MFA_ENCRYPTION_KEY_FILE: /run/secrets/mfa_key
       FORWARDED_ALLOW_IPS: ${FP_PROXY_IP:-172.29.88.2}
     secrets: [db_runtime_password, s3_password, session_secret, mfa_key]
-    networks: [backend, edge]
+    networks:
+      backend: {}
+      edge:
+        ipv4_address: ${FP_API_IP:-172.29.88.3}
     depends_on:
       migrate:
         condition: service_completed_successfully

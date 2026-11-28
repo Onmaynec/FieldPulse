@@ -17,6 +17,7 @@ from .api import emit, fmt, serialize_ticket, template, ticket_for
 from .db import get_db
 from .models import Attachment, Ticket, User, Worklog, now
 from .security import current_user, roles
+from .ticket_queries import visibility
 from .media import save_image, read_image
 
 router = APIRouter(prefix="/api/v1")
@@ -165,9 +166,9 @@ def get_photo(attachment_id: str, thumb: bool = False,
               user: User = Depends(current_user),
               db: Session = Depends(get_db)):
     from fastapi.responses import Response
-    a = db.get(Attachment, attachment_id)
+    a = db.scalar(select(Attachment).join(Ticket, Ticket.id == Attachment.ticket_id)
+                  .where(Attachment.id == attachment_id, visibility(user)))
     if not a:
         raise HTTPException(404, detail="Фото не найдено")
-    ticket_for(db, user, a.ticket_id)
     return Response(read_image(a.thumb_key if thumb else a.storage_key),
                     media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})

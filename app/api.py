@@ -503,17 +503,18 @@ def serialize_act(a):
 @router.get("/acts/{act_id}")
 def act_detail(act_id: str, user: User = Depends(current_user),
                db: Session = Depends(get_db)):
-    a = db.get(Act, act_id)
+    a = db.scalar(select(Act).join(Ticket, Ticket.id == Act.ticket_id)
+                  .where(Act.id == act_id, visibility(user)))
     if not a:
         raise HTTPException(404, detail="Акт не найден")
-    ticket_for(db, user, a.ticket_id)
     return serialize_act(a)
 
 @router.post("/acts/{act_id}/decision")
 def act_decision(act_id: str, data: DecisionInput,
                  user: User = Depends(roles("client", "manager")),
                  db: Session = Depends(get_db)):
-    a = db.scalar(select(Act).where(Act.id == act_id).with_for_update())
+    a = db.scalar(select(Act).where(Act.id == act_id,
+                  Act.ticket_id.in_(select(Ticket.id).where(visibility(user)))).with_for_update())
     if not a:
         raise HTTPException(404, detail="Акт не найден")
     t = db.scalar(select(Ticket).where(Ticket.id == a.ticket_id).with_for_update())

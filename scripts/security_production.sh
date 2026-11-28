@@ -9,6 +9,8 @@ out="$PWD/security-artifacts"
 mkdir -p "$out"
 compose=(docker compose -p "fp-security-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}" -f compose.production.yaml)
 cleanup() {
+  code=$?
+  if [ "$code" -ne 0 ]; then "${compose[@]}" logs --tail 100 || true; fi
   "${compose[@]}" down -v --remove-orphans || true
   rm -rf "$FP_SECRETS_DIR"
 }

@@ -55,9 +55,13 @@ def session_from_request(request, db):
 
 def issue_session(db, user, request, response):
     token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    prior, prior_user = session_from_request(request, db)
-    if prior and prior_user.id == user.id:
-        prior.revoked_at = now()
+    old_token = request.cookies.get("fp_session", "")
+    if old_token and len(old_token) <= 128:
+        # Do not refresh the User ORM row here: login has just consumed a TOTP.
+        prior = db.scalar(select(AuthSession).where(
+            AuthSession.token_hash == token_hash("session", old_token), AuthSession.user_id == user.id))
+        if prior:
+            prior.revoked_at = now()
     row = AuthSession(user_id=user.id, token_hash=token_hash("session", token),
                       csrf_hash=token_hash("csrf", csrf), expires_at=now()+timedelta(seconds=SESSION_AGE),
                       user_agent=request.headers.get("User-Agent", "")[:200])
@@ -116,7 +120,7 @@ def current_user(request: Request, db: Session = Depends(get_db)):
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         c = request.cookies.get("fp_csrf", "")
         header = request.headers.get("X-CSRF-Token", "")
-        if (not c or len(c) > 128 or not hmac.compare_digest(c, header) or
+        if (not c or len(c) > 128 or len(header) > 128 or not c.isascii() or not header.isascii() or not hmac.compare_digest(c, header) or
                 not hmac.compare_digest(token_hash("csrf", c), row.csrf_hash)):
             raise HTTPException(403, detail="Не пройдена проверка CSRF")
         # Personal security and filters are not business-data mutations.
