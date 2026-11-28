@@ -5,13 +5,14 @@ Event entries, never mutable current contract defaults.
 """
 from collections import defaultdict
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .db import get_db
 from .models import Event, Outbox, Pause, Site, Ticket, User, now
-from .security import roles
+from .security import roles, access_ticket, site_visibility, global_staff
+from .ticket_queries import visibility
 from .sla import aware, working_minutes
 from .worker_health import snapshot
 from .api import fmt, percentile
@@ -78,8 +79,8 @@ def evidence(ticket, events, pauses, at=None):
 
 @router.get("/sites")
 def sites_report(user: User = Depends(STAFF), db: Session = Depends(get_db)):
-    sites = db.scalars(select(Site).order_by(Site.name, Site.id)).all()
-    tickets = db.scalars(select(Ticket).order_by(Ticket.id)).all()
+    sites = db.scalars(select(Site).where(site_visibility(user)).order_by(Site.name, Site.id)).all()
+    tickets = db.scalars(select(Ticket).where(visibility(user)).order_by(Ticket.id)).all()
     violations = load_violations(db, [t.id for t in tickets])
     groups = defaultdict(list)
     for t in tickets:
@@ -113,9 +114,7 @@ def sites_report(user: User = Depends(STAFF), db: Session = Depends(get_db)):
 @router.get("/tickets/{ticket_id}/reconcile")
 def ticket_reconcile(ticket_id: str, user: User = Depends(STAFF),
                      db: Session = Depends(get_db)):
-    t = db.get(Ticket, ticket_id)
-    if not t:
-        raise HTTPException(404, detail="Заявка не найдена")
+    t = access_ticket(db, user, db.get(Ticket, ticket_id))
     events = db.scalars(select(Event).where(
         Event.ticket_id == ticket_id).order_by(Event.id)).all()
     pauses = db.scalars(select(Pause).where(
@@ -133,7 +132,7 @@ def ticket_reconcile(ticket_id: str, user: User = Depends(STAFF),
 
 
 @router.get("/operations")
-def operations(user: User = Depends(STAFF), db: Session = Depends(get_db)):
+def operations(user: User = Depends(global_staff), db: Session = Depends(get_db)):
     pending = db.scalar(select(func.count(Outbox.id)).where(Outbox.sent_at.is_(None))) or 0
     pauses = db.scalar(select(func.count(Pause.id)).where(Pause.ended_at.is_(None))) or 0
     unresolved = db.scalar(select(func.count(Ticket.id)).where(
@@ -164,6 +163,6 @@ def operations(user: User = Depends(STAFF), db: Session = Depends(get_db)):
 
 
 @router.get("/worker-health")
-def worker_health(user: User = Depends(STAFF), db: Session = Depends(get_db)):
+def worker_health(user: User = Depends(global_staff), db: Session = Depends(get_db)):
     """Staff-only heartbeat, independent of whether an SLA event was emitted."""
     return snapshot(db)

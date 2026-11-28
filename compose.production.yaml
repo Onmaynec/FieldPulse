@@ -1,0 +1,179 @@
+# Standalone deployment. Do NOT combine with the development compose.yaml.
+name: fieldpulse-production
+x-runtime-env: &runtime-env
+  FP_ENV: production
+  DB_USER: fp_runtime
+  DB_PASSWORD_FILE: /run/secrets/db_runtime_password
+  S3_ENDPOINT: http://minio:9000
+  S3_BUCKET: fieldpulse
+  S3_ACCESS_KEY: fieldpulse
+  S3_SECRET_KEY_FILE: /run/secrets/s3_password
+  COOKIE_SECURE: "1"
+  ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+x-runtime: &runtime
+  build: .
+  restart: unless-stopped
+  environment: *runtime-env
+  secrets: [db_runtime_password, s3_password]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  networks: [backend]
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: fieldpulse
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, db_owner_password, db_runtime_password, db_backup_password]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres/10-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d fieldpulse"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: fieldpulse
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/s3_password
+    secrets: [s3_password]
+    volumes: [minio_data:/data]
+    networks: [backend]
+  migrate:
+    build: .
+    command: alembic upgrade head
+    environment:
+      <<: *runtime-env
+      DB_USER: fp_owner
+      DB_PASSWORD_FILE: /run/secrets/db_owner_password
+    secrets: [db_owner_password, s3_password]
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    <<: *runtime
+    environment:
+      <<: *runtime-env
+      SESSION_SECRET_FILE: /run/secrets/session_secret
+      MFA_ENCRYPTION_KEY_FILE: /run/secrets/mfa_key
+      FORWARDED_ALLOW_IPS: ${FP_PROXY_IP:-172.29.88.2}
+    secrets: [db_runtime_password, s3_password, session_secret, mfa_key]
+    networks: [backend, edge]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      retries: 10
+  worker:
+    <<: *runtime
+    command: python -m app.worker
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker_health", "--check"]
+      interval: 30s
+      timeout: 6s
+      start_period: 35s
+      retries: 2
+  monitor:
+    <<: *runtime
+    command: python -m app.monitor
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.monitor", "--check"]
+      interval: 30s
+      timeout: 6s
+      start_period: 40s
+      retries: 2
+  backup:
+    profiles: [backup]
+    <<: *runtime
+    command: python -m app.backup_scheduler
+    environment:
+      <<: *runtime-env
+      DB_USER: fp_backup
+      DB_PASSWORD_FILE: /run/secrets/db_backup_password
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+    secrets: [db_backup_password, s3_password]
+    volumes: [backup_data:/backups]
+  operator:
+    profiles: [operator]
+    <<: *runtime
+    restart: "no"
+    command: python -m app.operator
+    secrets: [db_runtime_password, s3_password, session_secret, mfa_key]
+    environment:
+      <<: *runtime-env
+      SESSION_SECRET_FILE: /run/secrets/session_secret
+      MFA_ENCRYPTION_KEY_FILE: /run/secrets/mfa_key
+  restore:
+    profiles: [operator]
+    <<: *runtime
+    restart: "no"
+    command: python -m app.backup --help
+    environment:
+      <<: *runtime-env
+      DB_USER: fp_owner
+      DB_PASSWORD_FILE: /run/secrets/db_owner_password
+    secrets: [db_owner_password, s3_password]
+    volumes: [backup_data:/backups]
+  proxy:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    environment:
+      FP_PUBLIC_HOST: ${FP_PUBLIC_HOST:?Set FP_PUBLIC_HOST to the TLS hostname}
+      NGINX_ENVSUBST_FILTER: "^FP_PUBLIC_HOST$"
+    ports:
+      - "${FP_HTTP_PORT:-80}:80"
+      - "${FP_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./deploy/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    secrets: [tls_certificate, tls_key]
+    networks:
+      edge:
+        ipv4_address: ${FP_PROXY_IP:-172.29.88.2}
+    depends_on:
+      api:
+        condition: service_healthy
+networks:
+  backend:
+  edge:
+    ipam:
+      config:
+        - subnet: ${FP_PROXY_SUBNET:-172.29.88.0/24}
+volumes:
+  postgres_data:
+  minio_data:
+  backup_data:
+secrets:
+  postgres_password:
+    file: ${FP_SECRETS_DIR:-./secrets}/postgres_password
+  db_owner_password:
+    file: ${FP_SECRETS_DIR:-./secrets}/db_owner_password
+  db_runtime_password:
+    file: ${FP_SECRETS_DIR:-./secrets}/db_runtime_password
+  db_backup_password:
+    file: ${FP_SECRETS_DIR:-./secrets}/db_backup_password
+  s3_password:
+    file: ${FP_SECRETS_DIR:-./secrets}/s3_password
+  session_secret:
+    file: ${FP_SECRETS_DIR:-./secrets}/session_secret
+  mfa_key:
+    file: ${FP_SECRETS_DIR:-./secrets}/mfa_key
+  tls_certificate:
+    file: ${FP_SECRETS_DIR:-./secrets}/tls_certificate
+  tls_key:
+    file: ${FP_SECRETS_DIR:-./secrets}/tls_key

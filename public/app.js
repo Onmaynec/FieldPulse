@@ -21,13 +21,14 @@ const ICON_PATH = {
  acts:'<path d="M7 3h8l4 4v14H5V3h2"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
  reports:'<path d="M4 20V11m6 9V5m6 15v-9m4 9V8"/><path d="M2 20h20"/>',
  inbox:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h5l2 3h4l2-3h5"/>',
+ security:'<path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/>',
  admin:'<circle cx="12" cy="12" r="3"/><path d="m19 13 2-1-2-1-.5-2 1-2-2-2-2 1-2-.5-1-2-1 2-2 .5-2-1-2 2 1 2-.5 2-2 1 2 1 .5 2-1 2 2 2 2-1 2 .5 1 2 1-2 2-.5 2 1 2-2-1-2z"/>'
 };
 const glyph = name => '<svg class="nav-glyph" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+ICON_PATH[name]+'</svg>';
 
 const ROLE = {admin:"Администратор",manager:"Руководитель",dispatcher:"Диспетчер",engineer:"Инженер",client:"Клиент"};
 const STATUS = {new:"Новая",triage:"Триаж",assigned:"Назначена",accepted:"Принята",in_progress:"В работе",approval:"Согласование",returned:"Возврат",closed:"Закрыта",cancelled:"Отменена"};
-const TITLE = {overview:"Обзор",tickets:"Заявки",sites:"Объекты",mobile:"Мобильное рабочее место",acts:"Акты выполненных работ",reports:"Аналитика",inbox:"Уведомления",admin:"Администрирование"};
+const TITLE = {overview:"Обзор",tickets:"Заявки",sites:"Объекты",mobile:"Мобильное рабочее место",acts:"Акты выполненных работ",reports:"Аналитика",inbox:"Уведомления",admin:"Администрирование",security:"Безопасность"};
 const CHECKS = {electrical:["isolation","voltage","result"],hvac:["filter","pressure","result"],low_voltage:["connection","signal","result"]};
 const CHECK_LABEL = {isolation:"Безопасное отключение",voltage:"Проверка напряжения",result:"Проверка результата",filter:"Состояние фильтра",pressure:"Давление системы",connection:"Подключение",signal:"Проверка сигнала",inspection:"Осмотр"};
 const safe = value => String(value == null ? "" : value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -43,14 +44,17 @@ async function api(path, options={}){
   if(options.method && !["GET","HEAD"].includes(options.method.toUpperCase()))headers["X-CSRF-Token"]=csrf();
   const response=await fetch("/api/v1"+path,{...options,headers,credentials:"same-origin"});
   const payload=await response.json().catch(()=>null);
-  if(!response.ok){const detail=payload&&payload.details;const message=(detail && detail.code?detail.code+": ":"")+(payload&&payload.message||"Ошибка соединения");const error=new Error(message);error.detail=detail;error.status=response.status;throw error;}
+  if(!response.ok){const detail=payload&&payload.details;const message=(detail && detail.code?detail.code+": ":"")+(payload&&payload.message||"Ошибка соединения");const error=new Error(message);error.detail=detail;error.status=response.status;if(response.status===401&&state.user&&!path.startsWith("/auth/"))lockLocal();throw error;}
   return payload;
 }
 function viewAuth(){const logged=Boolean(state.user);$("#login").hidden=logged;$("#shell").hidden=!logged;}
+const fullScope=()=>state.user?.scope?.mode==="all";
+const canManage=()=>!["manager","dispatcher"].includes(state.user?.role)||state.user.scope?.permissions==="manage";
 function navItems(){
-  if(state.user.role==="engineer")return ["overview","tickets","mobile","acts"];
-  if(state.user.role==="client")return ["overview","tickets","sites","acts"];
-  return state.user.role==="admin" ? ["overview","tickets","sites","reports","acts","inbox","admin"] : ["overview","tickets","sites","reports","acts","inbox"];
+  if(state.user.role==="engineer")return ["overview","tickets","mobile","acts","security"];
+  if(state.user.role==="client")return ["overview","tickets","sites","acts","security"];
+  return ["overview","tickets","sites","reports","acts",...(fullScope()?["inbox"]:[]),
+    ...(state.user.role==="admin"?["admin"]:[]),"security"];
 }
 function setIdentity(){
   $("#user-name").textContent=state.user.name;$("#user-role").textContent=ROLE[state.user.role]||state.user.role;
@@ -92,7 +96,7 @@ function overview(){
   const headline=state.user.role==="client"?"Контроль обслуживания":mine?"Мои выездные задачи":"Сервис под контролем";
   const header=pageHead("ОПЕРАЦИОННЫЙ ОБЗОР",headline,
     "Вся доступная вашей роли база, а не ограниченная выборка последних заявок.",
-    mine?'<button class="btn btn-primary" data-page="mobile">↗ Перейти к заданиям</button>':
+    mine?'<button class="btn btn-primary" data-page="mobile">↗ Перейти к заданиям</button>':!canManage()?"":
     '<button class="btn btn-primary" data-create-ticket>＋ Создать заявку</button>');
   const summary='<div class="stats">'+
     stat("Всего заявок",b.total,"По вашей учётной записи","▣")+
@@ -356,7 +360,7 @@ function reportsPage(){
     ].map(x=>'<div class="activity-item"><span class="activity-dot">↗</span><div><b>'+x[0]+'</b><small>'+x[1]+'</small></div></div>').join("")+'</div></div>')+'</div>'+
     panel("SLA по объектам","Список приоритетных объектов с нарушениями",'<div class="table-wrap"><table class="table"><thead><tr><th>ОБЪЕКТ</th><th>ЗАЯВКИ</th><th>НАРУШЕНИЯ</th><th>РЕАКЦИЯ P95</th></tr></thead><tbody>'+
       sites.map(s=>'<tr><td>'+safe(s.site)+'</td><td>'+s.total+'</td><td>'+s.breach_count+' ('+s.breach_percent+'%)</td><td>'+safe(s.reaction_p95_minutes??"—")+' мин</td></tr>').join("")+'</tbody></table></div>')+
-    panel("Операционное состояние","Исторические события и локальный mock inbox",'<div class="panel-body"><div class="activity">'+
+    (fullScope()?panel("Операционное состояние","Исторические события и локальный mock inbox",'<div class="panel-body"><div class="activity">'+
       [["Активные паузы SLA",ops.active_sla_pauses],
        ["Незавершённые заявки",ops.open_tickets],
        ["Без назначенного инженера",ops.unassigned_open_tickets],
@@ -370,7 +374,7 @@ function reportsPage(){
     panel("SLA worker","Подтверждённые проходы и ошибки отдельно от событий SLA",
       '<div class="panel-body">'+workerMonitor(ops.worker)+'</div>')+
     panel("Инциденты и оповещения","Журнал независимого наблюдения и состояния HTTPS-доставки",
-      '<div class="panel-body">'+incidentCenter()+'</div>');
+      '<div class="panel-body">'+incidentCenter()+'</div>'):'');
 }
 function inboxPage(){
   const notifications=state.notifications||[];
@@ -425,7 +429,7 @@ async function details(id){
     api("/tickets/"+encodeURIComponent(id)+"/checklist"),
   ]);
   state.timeline=history;
-  const canStaff=["admin","dispatcher","manager"].includes(state.user.role);
+  const canStaff=["admin","dispatcher","manager"].includes(state.user.role)&&canManage();
   const isEngineer=state.user.role==="engineer";
   const actions=[];
   function action(label,key,style="btn-outline"){actions.push('<button type="button" class="btn '+style+'" data-task-action="'+key+'">'+label+'</button>');}
@@ -495,7 +499,7 @@ async function assignment(){
 async function actModal(id){
   const a=await api("/acts/"+id);
   let c=a.content||{};
-  const canReview=["client","manager"].includes(state.user.role)&&a.status==="pending";
+  const canReview=["client","manager"].includes(state.user.role)&&canManage()&&a.status==="pending";
   const body='<div>'+status(a.status)+' <span class="muted">Редакция '+a.version+'</span></div>'+
     '<div class="detail-meta"><div><small>Заявка</small><strong>#'+short(a.ticket_id)+'</strong></div>'+
     '<div><small>Начало</small><strong>'+date(c.started_at)+'</strong></div>'+
@@ -560,6 +564,29 @@ async function workTicket(id){
     '<label>Фотографии (до 5 файлов по 10 МБ)<input type="file" name="photos" accept="image/jpeg,image/png,image/webp" multiple></label>'+
     '<button type="submit" class="btn btn-primary btn-wide">Сохранить локально <span>↗</span></button></div></form>');
 }
+const verifyFields=()=>'<label>Текущий пароль<input name="password" type="password" autocomplete="current-password" required></label><label>Код 2FA (если включена)<input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"></label>';
+function securityPage(){
+  const sessions=state.sessions||[];
+  return pageHead("УЧЁТНАЯ ЗАПИСЬ","Безопасность","Управление активными сеансами, паролем и двухфакторной аутентификацией.")+
+    '<div class="layout-two">'+panel("Двухфакторная защита",state.user.mfa_enabled?"TOTP включена":"Дополнительный фактор входа",
+    '<div class="panel-body"><button type="button" class="btn btn-primary" data-mfa="'+(state.user.mfa_enabled?"disable":"start")+'">'+(state.user.mfa_enabled?"Отключить 2FA":"Настроить 2FA")+'</button><p>Приложение-аутентификатор создаёт одноразовые коды. После изменения настроек войдите снова.</p></div>')+
+    panel("Пароль","После смены все сеансы будут завершены",'<div class="panel-body"><button class="btn btn-outline" data-password-change>Изменить пароль</button></div>')+'</div>'+
+    panel("Активные сеансы","Можно завершить любую свою серверную сессию",'<div class="panel-body">'+
+      sessions.map(x=>'<div class="activity-item"><span class="activity-dot">◉</span><div><b>'+safe(x.current?"Текущая сессия":"Другое устройство")+'</b><small>'+safe(x.user_agent||"Браузер")+'</small><small>Создана '+date(x.created_at)+' · до '+date(x.expires_at)+'</small><button class="btn btn-outline" data-revoke-session="'+safe(x.id)+'" data-current="'+x.current+'">Завершить</button></div></div>').join("")+'</div>')+
+    panel("Офлайн-данные","История и черновики сохраняются на доверенном устройстве",'<div class="panel-body"><p>Отзыв сессии блокирует API, но не может удалить данные с отключённого устройства. Используйте отдельный профиль браузера, шифрование диска и блокировку экрана.</p></div>');
+}
+function accessPanel(){
+  return panel("Управление доступом","Области доступа и статус сотрудников; изменения отзывают сессии",'<div class="panel-body"><div class="form-stack"><label>Пользователь<select id="access-user">'+(state.users||[]).filter(u=>u.role!=="admin").map(u=>'<option value="'+safe(u.id)+'">'+safe(u.name+" · "+ROLE[u.role]+" · "+(u.active?"активен":"заблокирован"))+'</option>').join("")+'</select></label><button class="btn btn-primary" data-create-account>Создать пользователя</button><button class="btn btn-outline" data-access-user>Изменить права</button><button class="btn btn-outline" data-issue-reset>Создать код сброса пароля</button><label>Объект<select id="department-site">'+state.sites.map(s=>'<option value="'+safe(s.id)+'">'+safe(s.name+" · "+(s.department||"без отдела"))+'</option>').join("")+'</select></label><button class="btn btn-outline" data-department>Назначить отдел</button></div></div>')+
+    panel("Журнал безопасности","Входы, выходы, отзывы сеансов и изменения доступа",'<div class="panel-body">'+(state.securityAudit||[]).map(x=>'<div class="activity-item"><span class="activity-dot">◉</span><div><b>'+safe(x.action)+'</b><small>'+date(x.created_at)+' · '+short(x.target)+'</small></div></div>').join("")+'</div>');
+}
+function accessModal(){
+  const u=(state.users||[]).find(x=>x.id===$("#access-user").value);if(!u)return;
+  const sc=u.scope||{},staff=["manager","dispatcher"].includes(u.role);
+  const options=(values,selected)=>values.map(x=>'<option '+(x===selected?"selected ":"")+'value="'+x+'">'+({all:"Все объекты",restricted:"Отделы / территории",none:"Нет доступа",read:"Только чтение",manage:"Управление"}[x])+'</option>').join("");
+  modal("Доступ: "+u.name,'<form class="form-stack" id="access-form" data-id="'+safe(u.id)+'"><label><input type="checkbox" name="active" '+(u.active?"checked":"")+'> Учётная запись активна</label>'+
+    (staff?'<label>Область<select name="mode">'+options(["none","all","restricted"],sc.mode)+'</select></label><label>Разрешения<select name="permissions">'+options(["read","manage"],sc.permissions)+'</select></label><label>Территории (через ;)<input name="areas" value="'+safe((sc.areas||[]).join(";"))+'"></label><label>Отделы (через ;)<input name="departments" value="'+safe((sc.departments||[]).join(";"))+'"></label>':'')+
+    verifyFields()+'<button class="btn btn-primary" type="submit">Сохранить и отозвать сессии</button></form>');
+}
 function adminPage(){
   const summary=state.adminSummary||{sites:0,assets:0,contracts:0,policies:0,engineers:0};
   const staff=state.engineers||[];
@@ -589,6 +616,7 @@ function adminPage(){
       (x.active?'<span class="status closed">Активен</span>':'<span class="status cancelled">Отключён</span>')+'</td>'+
       '<td><button class="btn btn-outline" data-edit-engineer="'+safe(x.id)+'">Редактировать ↗</button></td></tr>').join("")+
       '</tbody></table></div>')+
+    accessPanel()+
     panel("Административный журнал","История изменения политик, персонала и импорта",
       '<div class="panel-body"><div class="activity">'+(state.adminAudit||[]).map(a=>
       '<div class="activity-item"><span class="activity-dot">◉</span><div><b>'+safe(a.action)+' / '+safe(a.target)+'</b>'+
@@ -801,7 +829,7 @@ async function sync(){
       if(err.status===401){
         toast("Сессия истекла. Войдите снова: черновики сохранены на устройстве.",true);
         if(state.eventStream)state.eventStream.close();
-        state.user=null;clearIdentity();closeModal();viewAuth();
+        lockLocal();
       }else toast("Синхронизация прервана. Неподтверждённые черновики сохранены: "+err.message,true);
     }
   };
@@ -844,22 +872,23 @@ async function refresh(){
       if(state.page==="reports")state.report=await api("/reports/overview");
       if(state.page==="inbox")state.notifications=await api("/notifications");
       if(state.page==="reports"){
-        [state.siteReport,state.operations,state.incidents,state.incidentSummary]=await Promise.all([
-          api("/reports/sites"),api("/reports/operations"),
-          api("/operations/incidents?limit=20"),api("/operations/summary")]);
+        state.siteReport=await api("/reports/sites");
+        if(fullScope())[state.operations,state.incidents,state.incidentSummary]=await Promise.all([
+          api("/reports/operations"),api("/operations/incidents?limit=20"),api("/operations/summary")]);
       }
     }
     if(state.page==="acts")state.acts=await api("/acts");
     if(state.page==="admin" && role==="admin"){
-      [state.adminSummary,state.engineers,state.adminAudit]=await Promise.all([
-        api("/admin/summary"),api("/admin/engineers"),api("/admin/audit?limit=12")]);
+      [state.adminSummary,state.engineers,state.adminAudit,state.users,state.securityAudit,state.organizations]=await Promise.all([
+        api("/admin/summary"),api("/admin/engineers"),api("/admin/audit?limit=12"),api("/admin/users"),api("/admin/security-audit?limit=20"),api("/admin/organizations")]);
     }
+    if(state.page==="security")state.sessions=await api("/auth/sessions");
     if(role==="engineer")await cacheTasks();
   }catch(err){
     if(state.page!=="mobile"&&!navigator.onLine){toast("Нет сети. Перейдите в мобильное рабочее место.",true);}
     else toast(err.message,true);
   }
-  render();
+  if(state.user)render();
 }
 async function setPage(page){
   if(!navItems().includes(page))page="overview";
@@ -885,10 +914,11 @@ function render(){
   if(state.page==="reports")el.innerHTML=reportsPage();
   if(state.page==="inbox")el.innerHTML=inboxPage();
   if(state.page==="admin")el.innerHTML=adminPage();
+  if(state.page==="security")el.innerHTML=securityPage();
 }
 async function connectEvents(){
   if(state.eventStream)state.eventStream.close();
-  if(!navigator.onLine||state.user.role==="client")return;
+  if(!navigator.onLine||!state.user||state.user.role==="client")return;
   const stream=new EventSource("/api/v1/board/events");
   state.eventStream=stream;
   let last=0;
@@ -896,30 +926,54 @@ async function connectEvents(){
     // Refresh the registry data only: do not wipe active search focus or
     // temporarily replace a newly saved personal view with a stale list.
     if(state.page==="tickets")loadTicketPage().catch(()=>{});
-    else if(state.page!=="mobile")refresh().catch(()=>{});});
+    else if(!["mobile","security","admin"].includes(state.page))refresh().catch(()=>{});});
 }
 async function loginSubmit(form){
   const obj=Object.fromEntries(new FormData(form));
   const user=await api("/auth/login",{method:"POST",body:obj});
-  state.user=user;rememberIdentity(user);
+  lockLocal();state.user=user;rememberIdentity(user);
+  try{localStorage.removeItem("FieldPulseLogoutPending");}catch{}
+  form.reset();$("#login-error").textContent="";
   try{state.lastCached=localStorage.getItem("FieldPulseLastCached:"+user.id)||null;}catch{}
   state.page=user.role==="engineer"?"mobile":"overview";
   viewAuth();if(user.role==="engineer")await migrateLegacy();
   await setPage(state.page);connectEvents();
   if(user.role==="engineer")await sync();
 }
-async function logout(){
-  try{await api("/auth/logout",{method:"POST"});}catch{}
+function lockLocal(){
   if(state.eventStream)state.eventStream.close();
-  state.user=null;state.ticketViews=[];state.activeViewId="";
+  state.user=null;state.eventStream=null;
+  for(const key of ["tickets","sites","acts","timeline","suggestions","ticketViews","ticketCursors","localTasks","queue","notifications","users","securityAudit","engineers","adminAudit","sessions","incidents"])state[key]=[];
+  for(const key of ["report","selected","board","siteReport","operations","incidentSummary","adminSummary","adminContract"])state[key]=null;
+  state.ticketData={items:[],total:0,page:1,pages:0};state.activeViewId="";
   state.filter="";state.ticketStatus="";state.ticketPriority="";
-  state.ticketSort="newest";state.ticketPage=1;state.ticketPageSize=20;
-  state.ticketMode="offset";state.ticketCursors=[];state.board=null;
-  clearIdentity();
-  closeModal();viewAuth();
+  state.ticketSort="newest";state.ticketPage=1;state.ticketPageSize=20;state.ticketMode="offset";
+  state.ticketRequestId++;clearIdentity();closeModal();$("#content").innerHTML="";viewAuth();
+}
+async function finalizeLogout(){
+  try{await api("/auth/logout",{method:"POST"});}
+  catch(err){if(err.status!==401)return false;}
+  try{localStorage.removeItem("FieldPulseLogoutPending");}catch{}
+  return true;
+}
+async function logout(){
+  try{localStorage.setItem("FieldPulseLogoutPending","1");}catch{}
+  lockLocal();
+  if(!await finalizeLogout())toast("Устройство заблокировано. Серверная сессия будет завершена при подключении.",true);
+}
+async function checkSession(){
+  if(!navigator.onLine||!state.user)return;
+  const id=state.user.id;
+  try{const fresh=await api("/auth/me");
+    if(state.user?.id===id&&(fresh.id!==id||JSON.stringify(fresh.scope)!==JSON.stringify(state.user.scope))){
+      lockLocal();toast("Права изменены. Войдите снова.",true);
+    }
+  }catch(err){if(err.status===401&&state.user?.id===id){lockLocal();toast("Сессия завершена. Войдите снова.",true);}}
 }
 async function init(){
   updateNetwork();
+  try{const config=await api("/auth/config");$(".demo-accounts").hidden=!config.demo;}catch{}
+  try{if(localStorage.getItem("FieldPulseLogoutPending")){await finalizeLogout();viewAuth();return;}}catch{}
   if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
   try{state.user=await api("/auth/me");rememberIdentity(state.user);}
   catch(err){
@@ -1000,6 +1054,18 @@ document.addEventListener("click",async event=>{
       await refreshWorkerMonitor();
       toast("Инцидент отмечен как просмотренный");return;
     }
+    if(el.matches("[data-reset-password]")){modal("Сброс пароля",'<form id="reset-form" class="form-stack"><label>Одноразовый код от администратора<input name="token" required autocomplete="off"></label><label>Новый пароль<input name="new_password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label><label>Код 2FA (если включена)<input name="code" maxlength="6" inputmode="numeric"></label><button type="submit" class="btn btn-primary">Сбросить пароль</button></form>');return;}
+    if(el.matches("[data-revoke-session]")){
+      if(!confirm("Завершить эту сессию?"))return;
+      await api("/auth/sessions/"+el.dataset.revokeSession,{method:"DELETE"});
+      if(el.dataset.current==="true")lockLocal();else await refresh();return;
+    }
+    if(el.matches("[data-mfa]")){modal("Двухфакторная аутентификация",'<form id="mfa-form" data-action="'+el.dataset.mfa+'" class="form-stack">'+verifyFields()+'<button type="submit" class="btn btn-primary">Продолжить</button></form>');return;}
+    if(el.matches("[data-password-change]")){modal("Изменение пароля",'<form id="password-form" class="form-stack">'+verifyFields()+'<label>Новый пароль<input name="new_password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label><button type="submit" class="btn btn-primary">Изменить пароль</button></form>');return;}
+    if(el.matches("[data-create-account]")){modal("Новый пользователь",'<form id="create-account-form" class="form-stack"><label>Имя<input name="name" maxlength="120" required></label><label>Email<input name="email" type="email" maxlength="200" required></label><label>Роль<select name="role">'+["client","engineer","dispatcher","manager"].map(x=>'<option value="'+x+'">'+ROLE[x]+'</option>').join("")+'</select></label><label>Организация<select name="org_id">'+(state.organizations||[]).map(x=>'<option value="'+safe(x.id)+'">'+safe(x.name)+'</option>').join("")+'</select></label>'+verifyFields()+'<button class="btn btn-primary" type="submit">Создать и выдать код</button></form>');return;}
+    if(el.matches("[data-access-user]")){accessModal();return;}
+    if(el.matches("[data-issue-reset]")){const id=$("#access-user").value;if(!id)return;modal("Выдать одноразовый код",'<form id="issue-reset-form" data-id="'+safe(id)+'" class="form-stack">'+verifyFields()+'<button type="submit" class="btn btn-primary">Создать код на 30 минут</button></form>');return;}
+    if(el.matches("[data-department]")){const site=state.sites.find(s=>s.id===$("#department-site").value);if(!site)return;modal("Отдел объекта",'<form id="department-form" class="form-stack" data-id="'+safe(site.id)+'"><label>Название отдела<input name="department" maxlength="80" value="'+safe(site.department||"")+'"></label><button class="btn btn-primary" type="submit">Сохранить</button></form>');return;}
     if(el.matches("[data-close]")){closeModal();return;}
     if(el.matches("[data-create-ticket]")){await createTicketModal();return;}
     if(el.matches("[data-edit-policy]")){await adminPolicyModal();return;}
@@ -1055,10 +1121,28 @@ document.addEventListener("click",async event=>{
 });
 document.addEventListener("submit",async event=>{
   const form=event.target;
-  if(!["login-form","create-ticket-form","work-form","admin-import-form","admin-policy-form","admin-profile-form","admin-shift-form","ticket-view-form"].includes(form.id))return;
+  if(!["login-form","create-ticket-form","work-form","admin-import-form","admin-policy-form","admin-profile-form","admin-shift-form","ticket-view-form","reset-form","mfa-form","password-form","access-form","issue-reset-form","department-form","create-account-form"].includes(form.id))return;
   event.preventDefault();
   try{
     if(form.id==="login-form"){await loginSubmit(form);return;}
+    if(["reset-form","mfa-form","password-form","access-form","issue-reset-form","department-form","create-account-form"].includes(form.id)){
+      const data=Object.fromEntries(new FormData(form));
+      if(form.id==="reset-form"){await api("/auth/password/reset",{method:"POST",body:data});closeModal();toast("Пароль изменён. Войдите снова.");return;}
+      if(form.id==="password-form"){await api("/auth/password/change",{method:"POST",body:data});lockLocal();toast("Пароль изменён. Войдите снова.");return;}
+      if(form.id==="mfa-form"){
+        const result=await api("/auth/mfa/"+form.dataset.action,{method:"POST",body:data});
+        if(form.dataset.action==="start"){modal("Добавьте ключ в аутентификатор",'<p>Вручную введите ключ TOTP (SHA-1, 6 цифр, 30 секунд). Не передавайте его другим людям.</p><p><code>'+safe(result.secret)+'</code></p><form id="mfa-form" data-action="confirm" class="form-stack">'+verifyFields()+'<button class="btn btn-primary" type="submit">Подтвердить код</button></form>');}
+        else{lockLocal();toast("Настройки 2FA изменены. Войдите снова.");}return;
+      }
+      if(form.id==="access-form"){
+        const split=v=>String(v||"").split(";").map(x=>x.trim()).filter(Boolean);
+        await api("/admin/users/"+form.dataset.id+"/access",{method:"PUT",body:{active:form.elements.active.checked,mode:data.mode||"none",permissions:data.permissions||"read",areas:split(data.areas),departments:split(data.departments),password:data.password,code:data.code}});
+        closeModal();await refresh();toast("Права изменены, сессии отозваны");return;
+      }
+      if(form.id==="department-form"){await api("/admin/sites/"+form.dataset.id+"/department",{method:"PUT",body:data});closeModal();await refresh();return;}
+      const result=await (form.id==="create-account-form"?api("/admin/users",{method:"POST",body:data}):api("/auth/password/reset/"+form.dataset.id,{method:"POST",body:data}));
+      modal("Одноразовый код",'<p>Передайте владельцу учётной записи по проверенному защищённому каналу. Код действует 30 минут и показывается один раз.</p><label>Код<input readonly value="'+safe(result.token)+'"></label>');return;
+    }
     if(form.id==="ticket-view-form"){
       const name=String(new FormData(form).get("name")||"").trim();
       if(!name)throw new Error("Укажите название");
@@ -1187,7 +1271,8 @@ $("#global-search").addEventListener("click",async()=>{
   if(!state.user)return;
   await setPage("tickets");$("#ticket-search")?.focus();
 });
-window.addEventListener("online",()=>{updateNetwork();if(state.user&&state.user.role==="engineer")sync();else if(state.user)refresh();connectEvents();});
+window.addEventListener("online",async()=>{updateNetwork();try{if(localStorage.getItem("FieldPulseLogoutPending")){await finalizeLogout();return;}}catch{}await checkSession();if(state.user?.role==="engineer")sync();else if(state.user)refresh();connectEvents();});
+setInterval(checkSession,30000);
 window.addEventListener("offline",()=>{updateNetwork();if(state.eventStream)state.eventStream.close();});
 document.addEventListener("keydown",e=>{
   const dialog=$("#modal-root .modal");

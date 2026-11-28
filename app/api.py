@@ -1,13 +1,11 @@
 """Versioned FieldPulse HTTP API. Every entity lookup is authorized server-side."""
 import hashlib
 import json
-import os
-import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
@@ -15,15 +13,15 @@ from sqlalchemy.orm import Session
 
 from .db import get_db
 from .models import (
-    Act, Asset, Attachment, AuthAttempt, BoardEvent, Contract, Event, Idempotency, Organization,
+    Act, Asset, Attachment, BoardEvent, Contract, Event, Idempotency, Organization,
     Outbox, Pause, Shift, Site, SLAPolicy, Ticket, TicketView, User, Worklog, now
 )
 from .security import (
-    access_site, access_ticket, current_user, roles, signer, hash_password,
-    verify_password
+    access_site, access_ticket, current_user, roles, site_visibility, global_staff,
+    session_from_request, unrestricted
 )
 from .sla import aware, deadline, snapshot, working_minutes
-from .ticket_queries import filtered_ticket_query, ticket_order
+from .ticket_queries import filtered_ticket_query, ticket_order, visibility
 
 router = APIRouter(prefix="/api/v1")
 OPEN = ("new", "triage", "assigned", "accepted", "in_progress", "approval", "returned")
@@ -33,10 +31,6 @@ TEMPLATES = {
     "hvac": ["filter", "pressure", "result"],
     "low_voltage": ["connection", "signal", "result"],
 }
-
-class LoginInput(BaseModel):
-    email: str
-    password: str
 
 class TicketInput(BaseModel):
     site_id: str
@@ -66,9 +60,6 @@ class DecisionInput(BaseModel):
 def fmt(dt):
     return aware(dt).isoformat() if dt else None
 
-def person(u):
-    return {"id": u.id, "name": u.name, "email": u.email, "role": u.role, "area": u.area, "skills": u.skills}
-
 def serialize_ticket(db, t):
     site = db.get(Site, t.site_id)
     asset = db.get(Asset, t.asset_id)
@@ -96,7 +87,7 @@ def emit(db, t, kind, actor=None, data=None, key=None):
     db.add(BoardEvent(org_id=t.org_id, ticket_id=t.id, kind=kind))
 
 def ticket_for(db, user, ticket_id):
-    ticket = ticket_id if isinstance(ticket_id, Ticket) else db.get(Ticket, ticket_id)
+    ticket = ticket_id if isinstance(ticket_id, Ticket) else (db.get(Ticket, ticket_id) if ticket_id else None)
     return access_ticket(db, user, ticket)
 
 def get_contract(db, site_id):
@@ -138,50 +129,11 @@ def idempotency(db, user, route, key, body, create=None):
                        request_hash=digest, response=result))
     return result
 
-@router.post("/auth/login")
-def login(data: LoginInput, response: Response, request: Request, db: Session = Depends(get_db)):
-    email = data.email.strip().lower()
-    remote = request.client.host if request.client else "unknown"
-    fingerprint = hashlib.sha256((remote + "|" + email).encode()).hexdigest()
-    cutoff = now() - timedelta(minutes=15)
-    db.query(AuthAttempt).filter(AuthAttempt.created_at < cutoff).delete(synchronize_session=False)
-    failures = db.scalar(select(func.count(AuthAttempt.id)).where(AuthAttempt.fingerprint == fingerprint)) or 0
-    if failures >= 5:
-        db.commit()
-        raise HTTPException(429, detail="Слишком много попыток. Повторите вход через 15 минут")
-    u = db.scalar(select(User).where(User.email == email))
-    if not u or not u.active or not verify_password(data.password, u.password_hash):
-        db.add(AuthAttempt(fingerprint=fingerprint, created_at=now()))
-        db.commit()
-        raise HTTPException(401, detail="Неверный логин или пароль")
-    db.query(AuthAttempt).filter(AuthAttempt.fingerprint == fingerprint).delete(synchronize_session=False)
-    db.commit()
-    secure = os.getenv("COOKIE_SECURE", "0") == "1"
-    response.set_cookie("fp_session", signer().dumps(u.id), max_age=43200,
-                        httponly=True, secure=secure, samesite="lax", path="/")
-    response.set_cookie("fp_csrf", secrets.token_urlsafe(24), max_age=43200,
-                        httponly=False, secure=secure, samesite="lax", path="/")
-    return person(u)
-
-@router.post("/auth/logout")
-def logout(response: Response, _: User = Depends(current_user)):
-    response.delete_cookie("fp_session", path="/")
-    response.delete_cookie("fp_csrf", path="/")
-    return {"ok": True}
-
-@router.get("/auth/me")
-def me(user: User = Depends(current_user)):
-    return person(user)
-
 @router.get("/sites")
 def sites(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    q = select(Site).order_by(Site.name)
-    if user.role == "client":
-        q = q.where(Site.org_id == user.org_id)
-    elif user.role == "engineer":
-        q = q.join(Ticket, Ticket.site_id == Site.id).where(Ticket.assignee_id == user.id).distinct()
+    q = select(Site).where(site_visibility(user)).order_by(Site.name)
     return [{"id": s.id, "name": s.name, "city": s.city, "area": s.area,
-             "timezone": s.timezone} for s in db.scalars(q).all()]
+             "timezone": s.timezone, "department": s.department} for s in db.scalars(q).all()]
 
 @router.get("/assets")
 def assets(site_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -198,10 +150,7 @@ def assets(site_id: str, user: User = Depends(current_user), db: Session = Depen
 def tickets(status: str | None = None, limit: int = Query(100, ge=1, le=500),
             user: User = Depends(current_user), db: Session = Depends(get_db)):
     q = select(Ticket).order_by(Ticket.created_at.desc(), Ticket.id.desc()).limit(limit)
-    if user.role == "client":
-        q = q.where(Ticket.org_id == user.org_id)
-    elif user.role == "engineer":
-        q = q.where(Ticket.assignee_id == user.id)
+    q = q.where(visibility(user))
     if status:
         q = q.where(Ticket.status == status)
     return [serialize_ticket(db, t) for t in db.scalars(q)]
@@ -356,13 +305,16 @@ def triage(ticket_id: str, data: VersionInput, user: User = Depends(roles(*STAFF
     db.commit()
     return serialize_ticket(db, t)
 
-def rank_engineers(db, t):
+def rank_engineers(db, t, user=None):
     site = db.get(Site, t.site_id)
     asset = db.get(Asset, t.asset_id)
     current = now()
     candidates = db.scalars(select(User).where(User.role == "engineer", User.active.is_(True))).all()
     result = []
     for u in candidates:
+        if user is not None:
+            if not unrestricted(user) and u.area != site.area:
+                continue
         on_shift = db.scalar(select(Shift.id).where(
             Shift.engineer_id == u.id,
             Shift.starts_at <= current, Shift.ends_at > current).limit(1)) is not None
@@ -372,6 +324,10 @@ def rank_engineers(db, t):
         skill = asset.kind in (u.skills or [])
         area = site.area == u.area
         eligible = skill and on_shift and load < 8
+        if user is not None and not unrestricted(user):
+            load = db.scalar(select(func.count(Ticket.id)).where(
+                visibility(user), Ticket.assignee_id == u.id,
+                Ticket.status.in_(("assigned", "accepted", "in_progress", "returned")))) or 0
         weights = {"skill": 50 if skill else 0, "shift": 25 if on_shift else 0,
                    "area": 15 if area else 0, "load": round(10 * max(0, 1 - load / 8), 2)}
         result.append({"id": u.id, "name": u.name, "area": u.area,
@@ -387,7 +343,7 @@ def rank_engineers(db, t):
 def suggestions(ticket_id: str, user: User = Depends(roles(*STAFF)),
                 db: Session = Depends(get_db)):
     t = ticket_for(db, user, ticket_id)
-    return rank_engineers(db, t)
+    return rank_engineers(db, t, user)
 
 @router.post("/tickets/{ticket_id}/assign")
 def assign(ticket_id: str, data: AssignInput, user: User = Depends(roles(*STAFF)),
@@ -397,7 +353,7 @@ def assign(ticket_id: str, data: AssignInput, user: User = Depends(roles(*STAFF)
     require_version(t, data.version)
     require_status(t, "new", "triage", "returned")
     db.scalar(select(User).where(User.id == data.engineer_id).with_for_update())
-    candidate = next((r for r in rank_engineers(db, t) if r["id"] == data.engineer_id), None)
+    candidate = next((r for r in rank_engineers(db, t, user) if r["id"] == data.engineer_id), None)
     if not candidate or not candidate["eligible"]:
         raise HTTPException(422, detail={"code": "ENGINEER_INELIGIBLE", "candidate": candidate})
     t.assignee_id, t.status, t.version = data.engineer_id, "assigned", t.version + 1
@@ -536,10 +492,7 @@ def submit(ticket_id: str, data: VersionInput, user: User = Depends(roles("engin
 @router.get("/acts")
 def acts(user: User = Depends(current_user), db: Session = Depends(get_db)):
     q = select(Act).join(Ticket, Ticket.id == Act.ticket_id).order_by(Act.created_at.desc()).limit(200)
-    if user.role == "client":
-        q = q.where(Ticket.org_id == user.org_id)
-    elif user.role == "engineer":
-        q = q.where(Ticket.assignee_id == user.id)
+    q = q.where(visibility(user))
     return [serialize_act(a) for a in db.scalars(q)]
 
 def serialize_act(a):
@@ -588,7 +541,7 @@ def act_decision(act_id: str, data: DecisionInput,
 
 @router.get("/sla/violations")
 def violations(user: User = Depends(roles(*STAFF)), db: Session = Depends(get_db)):
-    q = select(Event).where(Event.type.in_(("sla_reaction_breached", "sla_resolution_breached"))).order_by(Event.id.desc()).limit(500)
+    q = select(Event).join(Ticket, Ticket.id == Event.ticket_id).where(visibility(user), Event.type.in_(("sla_reaction_breached", "sla_resolution_breached"))).order_by(Event.id.desc()).limit(500)
     return [{"ticket_id": e.ticket_id, "type": e.type, "at": fmt(e.at), "data": e.data}
             for e in db.scalars(q)]
 
@@ -604,16 +557,16 @@ def percentile(values, fraction):
 
 @router.get("/reports/overview")
 def overview(user: User = Depends(roles(*STAFF)), db: Session = Depends(get_db)):
-    items = db.scalars(select(Ticket)).all()
+    items = db.scalars(select(Ticket).where(visibility(user))).all()
     reactions = [round(working_minutes(t.created_at, t.accepted_at,
                                         t.policy_snapshot["calendar"]), 2)
                  for t in items if t.accepted_at]
-    breaching = db.scalars(select(Event.ticket_id).where(
+    breaching = db.scalars(select(Event.ticket_id).join(Ticket, Ticket.id == Event.ticket_id).where(visibility(user),
         Event.type.in_(("sla_reaction_breached", "sla_resolution_breached"))).distinct()).all()
     repeated = sum(bool(t.duplicate_of) for t in items)
     loads = db.execute(select(User.name, func.count(Ticket.id)).join(
         Ticket, Ticket.assignee_id == User.id).where(
-        Ticket.status.in_(("assigned","accepted","in_progress","returned")))
+        visibility(user), Ticket.status.in_(("assigned","accepted","in_progress","returned")))
         .group_by(User.id).order_by(func.count(Ticket.id).desc()).limit(10)).all()
     return {
         "total": len(items), "open": sum(t.status in OPEN for t in items),
@@ -634,14 +587,21 @@ async def board_events(request: Request, user: User = Depends(current_user)):
     from .db import SessionLocal
     if user.role == "client":
         raise HTTPException(403, detail="Доступ к диспетчерской закрыт")
-    since = int(request.headers.get("Last-Event-ID") or request.query_params.get("since") or 0)
+    try:
+        since = max(0, int(request.headers.get("Last-Event-ID") or request.query_params.get("since") or 0))
+        if since > 2**63-1:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, detail="Недействительный курсор событий")
     async def stream():
         nonlocal since
         while not await request.is_disconnected():
             with SessionLocal() as db:
-                q = select(BoardEvent).where(BoardEvent.id > since).order_by(BoardEvent.id).limit(100)
-                if user.role == "engineer":
-                    q = q.join(Ticket, Ticket.id == BoardEvent.ticket_id).where(Ticket.assignee_id == user.id)
+                _, fresh_user = session_from_request(request, db)
+                if not fresh_user or fresh_user.role == "client":
+                    return
+                q = (select(BoardEvent).join(Ticket, Ticket.id == BoardEvent.ticket_id)
+                     .where(BoardEvent.id > since, visibility(fresh_user)).order_by(BoardEvent.id).limit(100))
                 for event in db.scalars(q):
                     since = event.id
                     yield "id: %s\nevent: board\ndata: %s\n\n" % (event.id, json.dumps(
@@ -652,6 +612,6 @@ async def board_events(request: Request, user: User = Depends(current_user)):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 @router.get("/notifications")
-def notifications(user: User = Depends(roles(*STAFF)), db: Session = Depends(get_db)):
+def notifications(user: User = Depends(global_staff), db: Session = Depends(get_db)):
     return [{"recipient": x.recipient, "subject": x.subject, "body": x.body, "at": fmt(x.created_at)}
             for x in db.scalars(select(Outbox).order_by(Outbox.id.desc()).limit(100))]

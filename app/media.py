@@ -9,14 +9,16 @@ from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from .config import secret
+
 Image.MAX_IMAGE_PIXELS = 25000000
 BUCKET = os.getenv("S3_BUCKET", "fieldpulse")
 
 def client():
     return boto3.client(
         "s3", endpoint_url=os.getenv("S3_ENDPOINT", "http://minio:9000"),
-        aws_access_key_id=os.getenv("S3_ACCESS_KEY", "fieldpulse"),
-        aws_secret_access_key=os.getenv("S3_SECRET_KEY", "change-me"),
+        aws_access_key_id=secret("S3_ACCESS_KEY", "fieldpulse"),
+        aws_secret_access_key=secret("S3_SECRET_KEY", "change-me"),
         region_name="us-east-1",
         config=Config(connect_timeout=3, read_timeout=10, retries={"mode": "standard", "total_max_attempts": 2})
     )

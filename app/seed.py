@@ -11,9 +11,12 @@ from .models import (
     Ticket, User, Worklog, now, uid
 )
 from .security import hash_password
+from .config import production
 from .sla import deadline, snapshot
 
 def seed(db):
+    if production():
+        raise RuntimeError("Demo seed is disabled in production")
     if db.scalar(select(Organization.id).limit(1)):
         print("База уже содержит данные; seed не изменил существующие записи")
         return
@@ -34,6 +37,8 @@ def seed(db):
     ]:
         u = User(id=uid(), org_id=org.id, name=name, email=email,
                  role=role, password_hash=password, skills=[], area="")
+        if role in ("manager", "dispatcher"):
+            u.access_scope = {"mode": "all", "permissions": "manage", "areas": [], "departments": []}
         users.append(u)
     engineer_skills = ["electrical", "hvac", "low_voltage"]
     regions = ["Центр", "Север", "Юг", "Запад", "Восток"]

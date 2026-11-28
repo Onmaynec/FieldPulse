@@ -11,6 +11,8 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from .db import SessionLocal
+from .config import production, validate_api_config
+from .auth import router as auth_router
 from .body_limit import BodyLimit
 from .media import client as storage_client, BUCKET
 from .backup import RESTORE_MARKER
@@ -24,9 +26,12 @@ from .incidents_api import router as incidents_router
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(message)s")
 logger = logging.getLogger("fieldpulse")
-app = FastAPI(title="FieldPulse", version="0.8.0",
+validate_api_config()
+app = FastAPI(title="FieldPulse", version="0.9.0",
               description="Диспетчеризация инженеров, SLA и офлайн-синхронизация",
-              docs_url="/api/docs", redoc_url=None)
+              docs_url=None if production() else "/api/docs", redoc_url=None,
+              openapi_url=None if production() else "/openapi.json")
+app.include_router(auth_router)
 app.include_router(board_router)
 app.include_router(seek_router)  # Static seek route before /tickets/{ticket_id}.
 app.include_router(api_router)
@@ -46,6 +51,10 @@ async def trace(request: Request, call_next):
         logger.exception('{"request_id":"%s","unhandled":true}', request_id)
         result = JSONResponse(status_code=500, content={
             "code": "INTERNAL_ERROR", "message": "Внутренняя ошибка", "requestId": request_id, "details": None})
+    if request.url.path.startswith("/api/"):
+        result.headers["Cache-Control"] = "no-store"
+    if production():
+        result.headers["Strict-Transport-Security"] = "max-age=31536000"
     result.headers["X-Request-ID"] = request_id
     result.headers["X-Content-Type-Options"] = "nosniff"
     result.headers["Referrer-Policy"] = "same-origin"

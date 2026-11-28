@@ -6,11 +6,11 @@ from sqlalchemy.orm import Session
 from .db import get_db
 from .models import IncidentDelivery, OperationalIncident, User, now
 from .monitor import monitor_snapshot
-from .security import roles
+from .security import global_staff
 from .sla import aware
 
 router = APIRouter(prefix="/api/v1/operations", tags=["operations"])
-STAFF = roles("admin", "manager", "dispatcher")
+STAFF = global_staff
 
 
 def json_incident(item):

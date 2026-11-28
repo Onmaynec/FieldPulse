@@ -8,7 +8,7 @@
   <meta name="description" content="FieldPulse — единая платформа диспетчеризации выездного сервиса">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css?v=0.8.0">
+  <link rel="stylesheet" href="/static/styles.css?v=0.9.0">
   <title>FieldPulse — сервис под контролем</title>
 </head>
 <body>
@@ -34,9 +34,11 @@
         <form id="login-form" class="form-stack">
           <label>Электронная почта<input name="email" type="email" required autocomplete="username" inputmode="email" placeholder="name@company.ru"></label>
           <label>Пароль<input name="password" type="password" required autocomplete="current-password" placeholder="••••••••"></label>
+          <label>Код 2FA (если настроен)<input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="000000"></label>
           <button class="btn btn-primary btn-wide" type="submit">Войти в систему <span>↗</span></button>
         </form>
-        <div class="demo-accounts">
+        <button type="button" class="btn btn-outline btn-wide" data-reset-password>Сбросить пароль по коду</button>
+        <div class="demo-accounts" hidden>
           <div class="overline">ДЕМОНСТРАЦИОННЫЕ РОЛИ</div>
           <div class="demo-grid">
             <button data-demo="dispatcher@fieldpulse.local">Диспетчер</button>
@@ -86,6 +88,6 @@
   </div>
   <div id="modal-root"></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=0.8.0" defer></script>
+  <script src="/static/app.js?v=0.9.0" defer></script>
 </body>
 </html>
